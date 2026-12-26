@@ -55,13 +55,10 @@ pub fn diagram(code: &str) -> Option<Diagram> {
     made
 }
 
-/// The page as it is saved: the model wrote it, so it may run its own
-/// scripts and styles but load nothing from the network.
-fn offline(html: &str) -> String {
-    format!(
-        "<!DOCTYPE html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" \
-         content=\"default-src 'unsafe-inline' data:\">\n{html}"
-    )
+/// The page as it is shown and saved. It is not fenced in: scripts, styles and
+/// whatever they load from the web work as they would in a browser.
+pub fn document(html: &str) -> String {
+    format!("<!DOCTYPE html><meta charset=\"utf-8\">\n{html}")
 }
 
 /// Write `html` where a browser can open it.
@@ -69,7 +66,7 @@ pub fn save_page(html: &str) -> Result<PathBuf, String> {
     let mut hash = DefaultHasher::new();
     html.hash(&mut hash);
     let file = std::env::temp_dir().join(format!("lmkit-preview-{:x}.html", hash.finish()));
-    std::fs::write(&file, offline(html))
+    std::fs::write(&file, document(html))
         .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
     Ok(file)
 }
@@ -95,12 +92,12 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_page_may_not_reach_the_network() {
+    fn a_saved_page_is_the_page_as_written() {
         let page = format!("<h1>Hi {}</h1>", std::process::id());
         let file = save_page(&page).unwrap();
         let text = std::fs::read_to_string(file).unwrap();
-        assert!(text.contains("default-src 'unsafe-inline' data:"));
-        assert!(text.ends_with(&page));
+        assert_eq!(text, document(&page));
+        assert!(text.starts_with("<!DOCTYPE html>") && text.ends_with(&page));
     }
 
     #[test]

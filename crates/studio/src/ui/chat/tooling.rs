@@ -1,11 +1,18 @@
 //! The chat's tools: the Search, Tools and Skills switches, the cards of what
 //! the model asks to run, and the loop that hands results back to it.
 
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use gpui::{Context, FontWeight, SharedString, div, prelude::*};
 use lmkit_core::openai::ToolCall;
+use serde_json::Value;
 
-use super::{ChatView, Menu, Thinking, Turn, menu_hint, menu_panel, menu_title, state_dir_of};
-use crate::chat_state::Call;
+use super::{
+    ChatView, Menu, Previews, Thinking, Turn, Written, block_id, code_block, menu_hint, menu_panel,
+    menu_title, state_dir_of,
+};
+use crate::chat_state::{Call, Role};
 use crate::mcp;
 use crate::skills;
 use crate::tools::{self, Approval, Enabled, MAX_ROUNDS};
@@ -17,6 +24,27 @@ pub(super) fn brief(text: &str, chars: usize) -> String {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
     }
+}
+
+/// An HTML file a call has written, and its text.
+fn written_page(c: &Call) -> Option<(Written, String)> {
+    let done = c.result.as_deref()?;
+    if c.call.name != "write_file" || done == REFUSED || done.starts_with("Error:") {
+        return None;
+    }
+    let args: Value = serde_json::from_str(&c.call.arguments).ok()?;
+    let path = args["path"].as_str()?;
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".html") || lower.ends_with(".htm")) {
+        return None;
+    }
+    // The result says where the file went, the folder of the time included.
+    let full = done.split_once(" bytes to ").map_or(path, |(_, full)| full);
+    let file = Written {
+        name: path.to_string(),
+        path: full.into(),
+    };
+    Some((file, args["content"].as_str()?.to_string()))
 }
 
 /// What a call asks for, whole: the words searched, the page or the command,
@@ -467,9 +495,17 @@ impl ChatView {
     pub(super) fn call_cards(
         &self,
         at: usize,
+        flipped: &Rc<HashSet<usize>>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
+        // A page written in the last exchange shows at once.
+        let previews = Previews {
+            view: cx.weak_entity(),
+            newest: !self.state.busy && self.state.msgs[at..].iter().all(|m| m.role != Role::User),
+            flipped: flipped.clone(),
+            covered: self.menu.is_some(),
+        };
         // Only the newest reply's calls can still be answered.
         let newest = at + 1 == self.state.msgs.len();
         let waiting = newest && !self.state.busy;
@@ -477,7 +513,7 @@ impl ChatView {
             .calls
             .iter()
             .enumerate()
-            .map(|(i, c)| {
+            .flat_map(|(i, c)| {
                 let asking = waiting && c.result.is_none() && !c.running;
                 let status = match &c.result {
                     Some(r) if r == REFUSED => "refused",
@@ -496,7 +532,13 @@ impl ChatView {
                     }
                     _ => c.call.name.clone(),
                 };
-                div()
+                let page = written_page(c).map(|(file, html)| {
+                    // Block ids no reply reaches.
+                    let id = block_id(at, 900 + i);
+                    code_block(id, "html", html, Some(previews.clone()), Some(file), theme)
+                        .into_any_element()
+                });
+                let card = div()
                     .debug_selector(move || format!("call-{at}-{i}"))
                     .flex()
                     .flex_col()
@@ -671,7 +713,8 @@ impl ChatView {
                                 })),
                         )
                     })
-                    .into_any_element()
+                    .into_any_element();
+                std::iter::once(card).chain(page)
             })
             .collect()
     }

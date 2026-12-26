@@ -1,12 +1,15 @@
 //! Chat view: streaming conversation, model picker, preset picker,
 //! persistent sessions sidebar, copy/export buttons and tokens/sec.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use gpui::{
     ClipboardItem, Context, Entity, ExternalPaths, Focusable, FontWeight, HighlightStyle,
-    ScrollHandle, StyledText, Subscription, Window, div, prelude::*, px,
+    ScrollHandle, StyledText, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 
 use crate::attach::{self, Attachment};
@@ -27,8 +30,10 @@ use crate::store::{self, Session};
 use crate::tools::Enabled;
 use crate::ui::emitter::GpuiEmitter;
 use crate::ui::models::ModelsView;
+use crate::ui::syntax;
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
+use crate::ui::webview;
 use crate::ui::widgets::{self, Kind};
 
 mod bar;
@@ -146,6 +151,18 @@ fn starters(seed: u64) -> [&'static str; 4] {
     [0, 1, 2, 3].map(|row| STARTERS[row][(seed / 6u64.pow(row as u32) % 6) as usize])
 }
 
+/// Another draw: every row moves on to one of its five other starters.
+fn redraw(seed: u64, roll: u64) -> u64 {
+    [0, 1, 2, 3]
+        .map(|row| {
+            let place = 6u64.pow(row);
+            let next = (seed / place % 6 + 1 + roll / 5u64.pow(row) % 5) % 6;
+            next * place
+        })
+        .iter()
+        .sum()
+}
+
 fn now_seed() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -218,6 +235,8 @@ pub struct ChatView {
     helper: crate::agent::Watch,
     /// Replies whose reasoning is unfolded.
     thought_open: std::collections::HashSet<usize>,
+    /// HTML blocks switched between their code and their page.
+    flipped: HashSet<usize>,
     /// The question whose rail mark is under the pointer.
     rail_hover: Option<usize>,
     /// Take the keyboard at the next draw.
@@ -333,6 +352,7 @@ impl ChatView {
             usage_open: None,
             helper: Default::default(),
             thought_open: Default::default(),
+            flipped: Default::default(),
             rail_hover: None,
             focus_next: false,
             speech: None,
@@ -1134,10 +1154,91 @@ fn styled(inline: &Inline, theme: &Theme) -> StyledText {
     StyledText::new(inline.text.clone()).with_highlights(highlights)
 }
 
+/// How tall a page is in the transcript.
+const INLINE_PAGE: f32 = 420.;
+
+/// A file a reply wrote: the name it was given and where it went.
+struct Written {
+    name: String,
+    path: PathBuf,
+}
+
+/// Point at a written file in the Finder.
+fn reveal_button(at: usize, path: PathBuf, theme: &Theme) -> impl IntoElement {
+    widgets::icon_button(
+        format!("code-reveal-{at}"),
+        "folder",
+        "Show in Finder",
+        theme,
+        move |_, _, cx| webview::reveal(&path, cx),
+    )
+}
+
 fn copy_button(id: String, text: String, theme: &Theme) -> impl IntoElement {
     widgets::icon_button(id, "copy", "Copy", theme, move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     })
+}
+
+/// The pages a transcript shows in place of their HTML.
+#[derive(Clone)]
+pub(crate) struct Previews {
+    view: WeakEntity<ChatView>,
+    /// This is the newest reply, and it is complete: its pages show at once.
+    newest: bool,
+    /// Blocks switched away from what they show by default.
+    flipped: Rc<HashSet<usize>>,
+    /// A menu is open: a page would draw over it.
+    covered: bool,
+}
+
+/// Switch a block between its HTML and the page.
+fn flip_button(
+    at: usize,
+    shown: bool,
+    folds: bool,
+    view: WeakEntity<ChatView>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let (icon, tip) = if shown && folds {
+        ("close", "Hide the page")
+    } else if shown {
+        ("code", "Show the code")
+    } else {
+        ("globe", "Show the page")
+    };
+    widgets::icon_button(
+        format!("code-flip-{at}"),
+        icon,
+        tip,
+        theme,
+        move |_, _, cx| {
+            let _ = view.update(cx, |view, cx| {
+                if !view.flipped.remove(&at) {
+                    view.flipped.insert(at);
+                }
+                cx.notify();
+            });
+        },
+    )
+}
+
+/// Show a page the model wrote in the side panel.
+fn show_button(
+    at: usize,
+    html: String,
+    view: WeakEntity<ChatView>,
+    theme: &Theme,
+) -> impl IntoElement {
+    widgets::icon_button(
+        format!("code-show-{at}"),
+        "panel",
+        "Open in the side panel",
+        theme,
+        move |_, _, cx| {
+            let _ = view.update(cx, |view, cx| view.open_page(html.clone(), cx));
+        },
+    )
 }
 
 /// Open a page the model wrote in the browser.
@@ -1145,7 +1246,7 @@ fn open_button(at: usize, html: String, theme: &Theme) -> impl IntoElement {
     widgets::icon_button(
         format!("code-open-{at}"),
         "external",
-        "Open in the browser (offline)",
+        "Open in the browser",
         theme,
         move |_, _, cx| {
             let _ = preview::save_page(&html)
@@ -1177,11 +1278,92 @@ fn code_body(language: &str, code: String, at: usize, theme: &Theme) -> gpui::Di
             .font_family("Menlo")
             .text_sm()
             .text_color(theme.fg)
-            .child(code),
+            .child({
+                let spans = syntax::spans(language, &code, theme.bg.l < 0.5);
+                StyledText::new(code).with_highlights(spans.iter().cloned())
+            }),
     }
 }
 
-pub(crate) fn reply(message: usize, content: &str, theme: &Theme) -> gpui::Div {
+/// A block of code under its name. An HTML one can show as its page; one from a
+/// `file` shows that or nothing, the code being elsewhere.
+fn code_block(
+    at: usize,
+    language: &str,
+    code: String,
+    previews: Option<Previews>,
+    file: Option<Written>,
+    theme: &Theme,
+) -> gpui::Div {
+    let folds = file.is_some();
+    let (title, path) = file.map_or((language.to_string(), None), |f| (f.name, Some(f.path)));
+    let previews = previews.filter(|_| language == "html" && webview::SHOWN);
+    let shown = previews
+        .as_ref()
+        .is_some_and(|p| p.newest != p.flipped.contains(&at));
+    div()
+        .overflow_hidden()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.bg)
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.muted)
+                .child(if title.is_empty() {
+                    "code".to_string()
+                } else {
+                    title
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .children(path.map(|path| reveal_button(at, path, theme)))
+                        .children(
+                            previews
+                                .clone()
+                                .map(|p| flip_button(at, shown, folds, p.view, theme)),
+                        )
+                        .children(
+                            previews
+                                .clone()
+                                .map(|p| show_button(at, code.clone(), p.view, theme)),
+                        )
+                        .children(
+                            (language == "html").then(|| open_button(at, code.clone(), theme)),
+                        )
+                        .child(copy_button(format!("code-copy-{at}"), code.clone(), theme)),
+                ),
+        )
+        .children((!folds || shown).then(|| {
+            match previews.filter(|_| shown) {
+                Some(p) => div()
+                    .debug_selector(move || format!("inline-{at}"))
+                    // shortcut: one height for every page, which
+                    // scrolls inside it; measure the page if that grates.
+                    .h(px(INLINE_PAGE))
+                    .bg(gpui::white())
+                    .child(webview::page(at, &code, p.covered)),
+                None => code_body(language, code, at, theme),
+            }
+        }))
+}
+
+/// `previews` is where HTML blocks can be shown as pages, if anywhere.
+pub(crate) fn reply(
+    message: usize,
+    content: &str,
+    theme: &Theme,
+    previews: Option<Previews>,
+) -> gpui::Div {
     let blocks = markdown::parse(content);
     div()
         .flex()
@@ -1202,43 +1384,15 @@ pub(crate) fn reply(message: usize, content: &str, theme: &Theme) -> gpui::Div {
                     .child(div().flex_none().text_color(theme.muted).child(marker))
                     .child(div().flex_1().min_w_0().child(styled(&text, theme)))
                     .into_any_element(),
-                Block::Code { language, code } => div()
-                    .overflow_hidden()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.bg)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .px_3()
-                            .py_1()
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .text_color(theme.muted)
-                            .child(if language.is_empty() {
-                                "code".to_string()
-                            } else {
-                                language.clone()
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .children((language == "html").then(|| {
-                                        open_button(block_id(message, i), code.clone(), theme)
-                                    }))
-                                    .child(copy_button(
-                                        format!("code-copy-{}", block_id(message, i)),
-                                        code.clone(),
-                                        theme,
-                                    )),
-                            ),
-                    )
-                    .child(code_body(&language, code, block_id(message, i), theme))
-                    .into_any_element(),
+                Block::Code { language, code } => code_block(
+                    block_id(message, i),
+                    &language,
+                    code,
+                    previews.clone(),
+                    None,
+                    theme,
+                )
+                .into_any_element(),
             }
         }))
 }
@@ -1288,8 +1442,7 @@ fn attachment_view(a: &Attachment, theme: &Theme) -> gpui::AnyElement {
 }
 
 fn turn(
-    i: usize,
-    m: ChatMsg,
+    (i, m): (usize, ChatMsg),
     (actions, cards): (Option<Vec<gpui::AnyElement>>, Vec<gpui::AnyElement>),
     usage: Option<gpui::Div>,
     on_tokens: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -1297,6 +1450,7 @@ fn turn(
         bool,
         impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ),
+    previews: Previews,
     theme: &Theme,
 ) -> impl IntoElement {
     let row = div().flex().flex_none().w_full().gap_3();
@@ -1383,7 +1537,7 @@ fn turn(
                         }),
                 )
                 .children(if !content.is_empty() {
-                    Some(reply(i, &content, theme))
+                    Some(reply(i, &content, theme, Some(previews)))
                 } else {
                     // A reply that only asks for tools has nothing to say yet.
                     cards
@@ -1852,6 +2006,7 @@ fn column() -> gpui::Div {
 impl gpui::Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fetch_icons(cx);
+        let flipped = Rc::new(self.flipped.clone());
         // The chat list gives way when the side panel would squeeze the chat.
         let listed = self.panel.fits_beside_list(window.viewport_size().width);
         let theme = Theme::new(cx);
@@ -1941,6 +2096,18 @@ impl gpui::Render for ChatView {
                                     }),
                                 )
                             }),
+                        ))
+                        .child(widgets::button(
+                            "starters-again",
+                            Some("dice"),
+                            "More ideas",
+                            Kind::Plain,
+                            false,
+                            &theme,
+                            cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                                this.seed = redraw(this.seed, now_seed());
+                                cx.notify();
+                            }),
                         )),
                 )
             })
@@ -1954,7 +2121,7 @@ impl gpui::Render for ChatView {
                         .is_some_and(|m| m.role == Role::User);
                 let actions = (m.role == Role::Assistant && !busy && closing)
                     .then(|| self.message_actions(i, &theme, cx));
-                let cards = self.call_cards(i, &theme, cx);
+                let cards = self.call_cards(i, &flipped, &theme, cx);
                 let usage = (self.usage_open == Some(i))
                     .then(|| self.usage_card(i, &theme, cx))
                     .flatten();
@@ -1968,12 +2135,17 @@ impl gpui::Render for ChatView {
                     cx.notify();
                 });
                 column().child(turn(
-                    i,
-                    m,
+                    (i, m),
                     (actions, cards),
                     usage,
                     tokens,
                     (open, unfold),
+                    Previews {
+                        view: cx.weak_entity(),
+                        newest: i + 1 == count && !busy,
+                        flipped: flipped.clone(),
+                        covered: self.menu.is_some(),
+                    },
                     &theme,
                 ))
             }))
@@ -3218,7 +3390,11 @@ mod ui_tests {
         });
         assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty() && !v.sending));
 
-        let starter = view.read_with(cx, |v, _| starters(v.seed)[1]);
+        let before = view.read_with(cx, |v, _| starters(v.seed));
+        click(cx, "starters-again");
+        let after = view.read_with(cx, |v, _| starters(v.seed));
+        assert!(before.iter().zip(after).all(|(a, b)| *a != b));
+        let starter = after[1];
         click(cx, starter);
         assert_eq!(draft(&view, cx), starter);
         click(cx, "chat-send");
@@ -3669,6 +3845,15 @@ mod ui_tests {
         let text = "```mermaid\nflowchart LR\n A --> B\n```\n\n```html\n<h1>Hi</h1>\n```";
         set_msgs(&view, vec![msg(Role::Assistant, text)], cx);
         assert!(shown(cx, "diagram-0") && !shown(cx, "code-open-0"));
+        assert!(!shown(cx, "code-show-0") && !shown(cx, "page"));
+        // The newest reply shows its page at once; the code is one click away.
+        assert!(shown(cx, "inline-1") && !shown(cx, "inline-0"));
+        click(cx, "code-flip-1");
+        assert!(!shown(cx, "inline-1"));
+        click(cx, "code-flip-1");
+        assert!(shown(cx, "inline-1"));
+        click(cx, "code-show-1");
+        assert!(shown(cx, "page") && shown(cx, "code-open-9999999"));
         assert!(!shown(cx, "diagram-1"));
         click(cx, "code-open-1");
         let url = cx.cx.opened_url().unwrap();
@@ -3676,6 +3861,57 @@ mod ui_tests {
             url.starts_with("file://") && url.ends_with(".html"),
             "{url}"
         );
+        click(cx, "panel-close");
+        assert!(!shown(cx, "page"));
+        // Another chat: the page of this one goes with it.
+        click(cx, "code-show-1");
+        view.update(cx, |v, cx| v.close_call(cx));
+        cx.run_until_parked();
+        assert!(!shown(cx, "page"));
+    }
+
+    #[gpui::test]
+    fn a_written_html_file_shows_as_its_page(cx: &mut TestAppContext) {
+        use crate::chat_state::Call;
+        use lmkit_core::openai::ToolCall;
+
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let call = |name: &str, path: &str, result: &str| Call {
+            call: ToolCall {
+                id: path.into(),
+                name: name.into(),
+                arguments: format!(r#"{{"path":"{path}","content":"<h1>Hi</h1>"}}"#),
+            },
+            result: Some(result.into()),
+            running: false,
+        };
+        let mut wrote = msg(Role::Assistant, "");
+        wrote.calls = vec![
+            call(
+                "write_file",
+                "cv.HTML",
+                "Wrote 11 bytes to /tmp/site/cv.HTML",
+            ),
+            call("write_file", "notes.txt", "Wrote 11 bytes"),
+            call("write_file", "no.html", "Error: denied"),
+            call("read_file", "read.htm", "<h1>Hi</h1>"),
+        ];
+        let msgs = vec![wrote, msg(Role::Assistant, "Saved.")];
+        set_msgs(&view, msgs.clone(), cx);
+        assert!(shown(cx, "inline-900") && shown(cx, "call-0-0"));
+        assert!(!shown(cx, "inline-901") && !shown(cx, "inline-902") && !shown(cx, "inline-903"));
+        click(cx, "code-reveal-900");
+        assert_eq!(cx.cx.opened_url().unwrap(), "file:///tmp/site/cv.HTML");
+        click(cx, "code-flip-900");
+        assert!(!shown(cx, "inline-900"));
+        // Once the user has moved on, it opens on request.
+        let mut later = msgs;
+        later.push(msg(Role::User, "Thanks"));
+        set_msgs(&view, later, cx);
+        assert!(shown(cx, "inline-900"));
+        click(cx, "code-flip-900");
+        assert!(!shown(cx, "inline-900"));
     }
 
     #[cfg(unix)]
@@ -5900,6 +6136,11 @@ mod ui_tests {
         assert_eq!(starters(last), [0, 1, 2, 3].map(|row| STARTERS[row][5]));
         assert_eq!(starters(1 + 6 * 2)[0], STARTERS[0][1]);
         assert_eq!(starters(1 + 6 * 2)[1], STARTERS[1][2]);
+        // A redraw changes all four, whatever the roll.
+        for roll in 0..625 {
+            let again = starters(redraw(last, roll));
+            assert!(starters(last).iter().zip(again).all(|(a, b)| *a != b));
+        }
         assert!(now_seed() > 0);
     }
 

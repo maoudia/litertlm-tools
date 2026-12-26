@@ -21,8 +21,12 @@ targets = [
 ]
 
 [advisories]
-# Default posture: any known vulnerability in the tree fails the check.
-ignore = []
+# Default posture: any advisory on the tree fails the check, but for these.
+ignore = [
+    # bincode 1.x is unmaintained, not vulnerable; syntect only reads with it
+    # the grammars and themes compiled into the studio.
+    "RUSTSEC-2025-0141",
+]
 
 [bans]
 # Duplicates across the tree are a warning here (the tauri tree is deep), not
