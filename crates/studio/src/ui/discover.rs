@@ -111,7 +111,7 @@ impl DiscoverView {
             Some(Err(e)) => widgets::error_banner(e, theme),
             Some(Ok(text)) => div()
                 .debug_selector(|| "readme-text".into())
-                .child(crate::ui::chat::reply(0, text, theme)),
+                .child(crate::ui::chat::reply(0, text, theme, None)),
         };
         div()
             .flex()

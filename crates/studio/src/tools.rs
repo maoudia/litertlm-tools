@@ -208,7 +208,8 @@ pub fn builtin(enabled: &Enabled) -> Vec<Value> {
         ));
         tools.push(definition(
             "write_file",
-            "Create or replace a text file.",
+            "Create or replace a text file, only when the user wants it saved. To just \
+             show code or a page, answer with a code block: HTML blocks are shown live.",
             strings(&[
                 ("path", "Path, absolute or from the working folder"),
                 ("content", "The whole new content"),

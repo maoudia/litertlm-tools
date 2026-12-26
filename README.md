@@ -203,8 +203,9 @@ keeps the command layer over `lmkit-core` and renders:
   codes and dates, and Copy.
   Levels are colour coded, and **Delete logs** (two clicks) empties the
   server log, which also resets the activity heatmap drawn from it.
-- **Chat** — markdown replies, copyable code, rendered Mermaid diagrams, HTML
-  opened in the browser, attachments (images, audio, text files; button or
+- **Chat** — markdown replies, highlighted and copyable code, rendered Mermaid
+  diagrams, HTML shown live in the chat or the side panel (macOS) or opened in
+  the browser, attachments (images, audio, text files; button or
   drag and drop), voice input with a choice of audio model, a thinking level,
   model picker, GPU/NPU/CPU switch that reloads the model, regenerate, saved
   sessions, presets and Markdown export. Each reply shows the accelerator,

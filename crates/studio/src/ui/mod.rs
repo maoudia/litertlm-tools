@@ -13,6 +13,7 @@ pub mod popover;
 pub mod server;
 pub mod settings;
 pub mod storage;
+mod syntax;
 pub mod system;
 #[cfg(test)]
 #[cfg(unix)]
@@ -21,6 +22,7 @@ pub mod text_input;
 pub mod theme;
 #[cfg(target_os = "macos")]
 mod tray;
+mod webview;
 pub mod widgets;
 
 use std::fs::{File, OpenOptions};

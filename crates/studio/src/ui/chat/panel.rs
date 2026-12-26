@@ -8,10 +8,11 @@ use std::time::Duration;
 use gpui::{Context, FontWeight, Hsla, Image, Task, div, prelude::*, px, relative, rgb};
 
 use super::tooling::{asked, brief};
-use super::{ChatView, Fill};
+use super::{ChatView, Fill, open_button};
 use crate::chat_state::Role;
 use crate::ui::system::{self, Readings, gigabytes};
 use crate::ui::theme::Theme;
+use crate::ui::webview;
 use crate::ui::widgets;
 use crate::{tools, web};
 
@@ -30,12 +31,14 @@ pub enum PanelTab {
     Terminal,
     /// One tool call in full, opened from its line in the chat.
     Call,
+    /// An HTML page from a reply, opened from its code block.
+    Page,
 }
 
 impl PanelTab {
     fn width(self) -> f32 {
-        // Command output needs more room than the other tabs.
-        if self == PanelTab::Terminal {
+        // Command output and pages need more room than the other tabs.
+        if matches!(self, PanelTab::Terminal | PanelTab::Page) {
             WIDTH + 320.
         } else {
             WIDTH
@@ -115,6 +118,8 @@ pub(super) struct Panel {
     pub(super) tab: Option<PanelTab>,
     /// The call shown: which reply, and which of its calls.
     call: (usize, usize),
+    /// The HTML of the page shown.
+    page: String,
     pub(super) history: Vec<Readings>,
     /// Reads the computer while the Monitor tab is up; dropping it stops it.
     pub(super) sampling: Option<Task<()>>,
@@ -251,9 +256,15 @@ impl ChatView {
         self.show_panel(Some(PanelTab::Call), cx);
     }
 
-    /// Close the panel if it shows a call: its chat is no longer on screen.
+    pub(super) fn open_page(&mut self, html: String, cx: &mut Context<Self>) {
+        self.panel.page = html;
+        self.show_panel(Some(PanelTab::Page), cx);
+    }
+
+    /// Close the panel if it shows a call or a page: its chat is no longer on screen.
     pub(super) fn close_call(&mut self, cx: &mut Context<Self>) {
-        if self.panel.tab == Some(PanelTab::Call) {
+        self.flipped.clear();
+        if matches!(self.panel.tab, Some(PanelTab::Call | PanelTab::Page)) {
             self.show_panel(None, cx);
         }
     }
@@ -417,8 +428,25 @@ impl ChatView {
                 .children(self.params.clone()),
             PanelTab::Terminal => self.terminal_tab(theme, cx),
             PanelTab::Call => self.call_tab(theme, cx),
+            PanelTab::Page => div()
+                .debug_selector(|| "page".to_string())
+                .flex_1()
+                .min_h_0()
+                // Pages are drawn for a white page, in the dark theme too.
+                .bg(gpui::white())
+                .child(webview::page(usize::MAX, &self.panel.page, false)),
         };
-        let head = if tab == PanelTab::Call {
+        let head = if tab == PanelTab::Page {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .child("Preview")
+                // An id no code block uses.
+                .child(open_button(9_999_999, self.panel.page.clone(), theme))
+        } else if tab == PanelTab::Call {
             let (at, i) = self.panel.call;
             let call = self.state.msgs.get(at).and_then(|m| m.calls.get(i));
             div()
@@ -441,7 +469,10 @@ impl ChatView {
                 .p_3()
                 .pt(px(36.))
                 // The terminal fills the height and scrolls itself.
-                .when(tab != PanelTab::Terminal, |this| this.overflow_y_scroll())
+                .when(
+                    !matches!(tab, PanelTab::Terminal | PanelTab::Page),
+                    |this| this.overflow_y_scroll(),
+                )
                 .border_l_1()
                 .border_color(theme.border)
                 .bg(theme.bg)
