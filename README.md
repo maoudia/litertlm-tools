@@ -190,6 +190,7 @@ keeps the command layer over `lmkit-core` and renders:
 | ![Status page](docs/screenshots/status.png) | ![Chat](docs/screenshots/chat.png) |
 | ![Models](docs/screenshots/models.png) | ![Downloads](docs/screenshots/downloads.png) |
 | ![Server page](docs/screenshots/server.png) | ![Logs](docs/screenshots/logs.png) |
+| ![Agents on the GPU, NPU and CPU](docs/screenshots/agents.png) | |
 
 - **Status** — server state and Restart/Stop, every server that runs (the
   chat's, and one for each accelerator started in Agents) with its model, address
