@@ -8,6 +8,7 @@ use gpui::{App, AppContext, Context, Task};
 use lmkit_core::supervisor;
 
 use crate::ServerCmds;
+use crate::lanes::Served;
 use crate::stats::{self, Record};
 use crate::ui::models::ModelsView;
 use crate::ui::system::{self, Readings, gigabytes};
@@ -25,6 +26,8 @@ pub struct Health {
     pub address: String,
     /// The model spec the chat loaded, such as `gemma,npu`.
     pub model: Option<String>,
+    /// Every server this app runs, that of the chat first.
+    pub servers: Vec<Served>,
     pub system: Readings,
     pub speed: Speed,
 }
@@ -106,6 +109,7 @@ fn look(cmds: &ServerCmds) -> Result<Health, String> {
         address: format!("{}:{}", status.host, status.port),
         model: crate::engine::read_active(&cmds.state_dir)
             .map(|spec| crate::sources::named_spec(&crate::sources::load(&cmds.state_dir), &spec)),
+        servers: crate::lanes::served(cmds),
         system: system::read(status.pid),
         speed: speed(&stats::load(&stats::file(&cmds.state_dir))),
     })
@@ -231,7 +235,9 @@ impl Monitor {
     }
 
     pub fn toggle_label(&self) -> &'static str {
-        if self.health.running {
+        if self.health.running && self.health.servers.len() > 1 {
+            "Stop All Servers"
+        } else if self.health.running {
             "Stop Server"
         } else {
             "Start Server"
@@ -279,7 +285,10 @@ impl Monitor {
                 format!("{} / {}", gigabytes(used), gigabytes(total))
             });
         let first = self.error.as_ref().map_or_else(
-            || format!("LMKit Server: {state} · {}", health.address),
+            || match health.servers.len() {
+                n if n > 1 && !self.busy => format!("LMKit: {n} servers running"),
+                _ => format!("LMKit Server: {state} · {}", health.address),
+            },
             |e| format!("Error: {e}"),
         );
         [
@@ -489,6 +498,12 @@ mod tests {
             assert!(m.health.running, "{:?}", m.error);
             assert_eq!(m.toggle_label(), "Stop Server");
             assert_eq!(m.can(), (true, true));
+        });
+        monitor.update(cx, |m, _| {
+            assert_eq!(m.health.servers.len(), 1);
+            m.health.servers = vec![Served::default(); 3];
+            assert_eq!(m.toggle_label(), "Stop All Servers");
+            assert_eq!(m.lines()[0], "LMKit: 3 servers running");
         });
         monitor.update(cx, |m, cx| {
             m.restart(cx);

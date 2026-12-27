@@ -6,6 +6,8 @@ use gpui::{
 };
 
 use crate::address;
+use crate::engine::Backend;
+use crate::lanes::{self, Lane, Served};
 use crate::stats::{self, Activity, Record};
 use crate::ui::logs::LogView;
 use crate::ui::system::{self, Readings, gigabytes, npu_state};
@@ -34,6 +36,8 @@ pub struct ServerView {
     pub log: Entity<LogView>,
     polling_started: bool,
     system: Readings,
+    /// Every server that runs, that of the chat first.
+    servers: Vec<Served>,
     records: Vec<Record>,
     activity: Activity,
     /// Statistics since this launch, or since forever.
@@ -71,6 +75,7 @@ impl ServerView {
             log,
             polling_started: false,
             system: Readings::default(),
+            servers: Vec::new(),
             records: Vec::new(),
             activity: Activity::default(),
             session_only: true,
@@ -123,6 +128,7 @@ impl ServerView {
                 }
                 self.status = Some(poll.status);
                 self.system = poll.system;
+                self.servers = poll.servers;
                 self.records = poll.records;
                 self.activity = poll.activity;
             }
@@ -323,6 +329,8 @@ struct Poll {
     /// Ours runs, or one started outside the app holds the port.
     answering: bool,
     system: Readings,
+    /// Every server that runs, that of the chat first.
+    servers: Vec<Served>,
     records: Vec<Record>,
     activity: Activity,
 }
@@ -334,6 +342,7 @@ fn poll(cmds: &ServerCmds) -> Result<Poll, String> {
     Ok(Poll {
         answering: status.running || lmkit_core::supervisor::port_open(&status.host, status.port),
         system: system::read(status.pid),
+        servers: lanes::served(cmds),
         records: stats::load(&stats::file(&cmds.state_dir)),
         // shortcut: rereads the whole log every poll; tail it if logs grow large.
         activity: stats::activity(&log, 7),
@@ -464,37 +473,107 @@ fn heatmap(activity: &Activity, theme: &Theme) -> gpui::Div {
         })
 }
 
-fn active_card(theme: &Theme, cx: &gpui::App) -> gpui::Div {
-    let active = crate::ui::active_model(cx);
-    match active.as_deref().map(crate::engine::split_spec) {
-        Some((id, backend)) => widgets::card(theme)
-            .flex_row()
-            .items_center()
-            .child(widgets::icon(
-                backend.map_or("cube", |b| b.id()),
-                20.,
-                theme.accent,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(crate::ui::model_name(id, cx)),
-            )
-            .child(value_text(backend.map_or("Auto", |b| b.label()), theme))
-            .child(widgets::badge("Loaded", theme.ok, theme.ok_bg)),
-        None => widgets::card(theme).child(
-            div()
-                .text_sm()
-                .text_color(theme.muted)
-                .child("No model loaded. Load one from Models or Chat."),
-        ),
-    }
+/// The servers together, when the memory of any is known.
+fn total_bytes(servers: &[Served]) -> Option<u64> {
+    servers.iter().filter_map(|s| s.bytes).reduce(|a, b| a + b)
 }
 
 impl ServerView {
+    /// Stop the lane on `backend`; the chat's server and the others go on.
+    fn stop_lane(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        let Ok(cmds) = self.cmds.clone() else { return };
+        let task = cx.background_spawn(async move { Lane::new(&cmds, backend).stop() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.error = result.err();
+                view.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// A line for each server: its accelerator, model, place and cost.
+    fn servers_card(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        if self.servers.is_empty() {
+            return widgets::card(theme).child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted)
+                    .child("No server runs. Start it above, or load a model in Chat."),
+            );
+        }
+        let rows = self.servers.iter().map(|server| {
+            let id = server.lane.map_or("chat", Backend::id);
+            let about = [
+                Some(
+                    if server.lane.is_some() {
+                        "Agents"
+                    } else {
+                        "Chat"
+                    }
+                    .to_string(),
+                ),
+                Some(server.address.clone()),
+                server.bytes.map(gigabytes),
+                server.uptime.as_ref().map(|up| format!("up {up}")),
+            ];
+            let about: Vec<String> = about.into_iter().flatten().collect();
+            let (name, state, ink, fill) = match (&server.model, server.lane) {
+                (Some(id), _) => {
+                    let name = crate::ui::model_name(id, cx);
+                    (name, "Loaded", theme.ok, theme.ok_bg)
+                }
+                (None, Some(_)) => ("Loading…".into(), "Loading", theme.warn, theme.warn_bg),
+                (None, None) => ("No model loaded".into(), "Ready", theme.muted, theme.hover),
+            };
+            div()
+                .debug_selector(move || format!("server-{id}"))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .child(server.backend.map_or_else(
+                            || div().child(widgets::icon("server", 18., theme.muted)),
+                            |b| widgets::accelerator(b, 18., theme.accent),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .child(value_text(about.join(" · "), theme)),
+                )
+                .child(widgets::badge(state, ink, fill))
+                .children(server.lane.map(|backend| {
+                    widgets::button(
+                        format!("server-stop-{id}"),
+                        None,
+                        "Stop",
+                        Kind::Plain,
+                        self.busy,
+                        theme,
+                        cx.listener(move |this, _: &gpui::ClickEvent, _w, cx| {
+                            this.stop_lane(backend, cx)
+                        }),
+                    )
+                }))
+        });
+        widgets::list(rows.collect::<Vec<_>>(), theme)
+    }
+
     fn running(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.running)
     }
@@ -516,7 +595,13 @@ impl ServerView {
             } else {
                 "Will listen on"
             };
-            format!("{verb} {}:{}", s.host, s.port)
+            let others = self.servers.iter().filter(|s| s.lane.is_some()).count();
+            let others = match others {
+                0 => String::new(),
+                1 => " · 1 more server for agents".into(),
+                n => format!(" · {n} more servers for agents"),
+            };
+            format!("{verb} {}:{}{others}", s.host, s.port)
         });
         widgets::card(theme)
             .flex_row()
@@ -555,7 +640,11 @@ impl ServerView {
             .child(widgets::button(
                 if running { "stop" } else { "start" },
                 Some(if running { "stop" } else { "play" }),
-                if running { "Stop" } else { "Start" },
+                match running {
+                    true if self.servers.len() > 1 => "Stop all",
+                    true => "Stop",
+                    false => "Start",
+                },
                 if running { Kind::Danger } else { Kind::Primary },
                 self.busy,
                 theme,
@@ -733,12 +822,12 @@ impl ServerView {
                     theme,
                 )),
             )
-            .child(row("Server memory", theme).child(value_text(
-                r.server_bytes.map_or_else(dash, gigabytes),
+            .child(row("Memory of the servers", theme).child(value_text(
+                total_bytes(&self.servers).map_or_else(dash, gigabytes),
                 theme,
             )))
             .child(
-                row("Server uptime", theme)
+                row("Uptime of the chat server", theme)
                     .child(value_text(r.uptime.clone().unwrap_or_else(dash), theme)),
             )
     }
@@ -818,6 +907,13 @@ impl ServerView {
             (!shown.is_empty()).then(|| widgets::list(per_model, theme).into_any_element());
 
         let mut page = vec![
+            widgets::section(
+                "SERVERS",
+                "one for the chat, and one for each accelerator started in Agents",
+                theme,
+            )
+            .into_any_element(),
+            self.servers_card(theme, cx).into_any_element(),
             div()
                 .flex()
                 .items_center()
@@ -862,8 +958,6 @@ impl ServerView {
                     theme,
                 ))
                 .into_any_element(),
-            widgets::section("ACTIVE NOW", "", theme).into_any_element(),
-            active_card(theme, cx).into_any_element(),
         ];
         page.extend(per_model);
         page.extend([
@@ -1471,12 +1565,43 @@ mod ui_tests {
             cx.run_until_parked();
             assert_eq!(shown(cx, "stop"), running);
         }
-        cx.update(|_, cx| {
-            crate::ui::set_active_model(Some("alpha,gpu".into()), &sandbox.state(), cx)
-        });
-        cx.run_until_parked();
-        cx.update(|_, cx| crate::ui::set_active_model(Some("alpha".into()), &sandbox.state(), cx));
-        cx.run_until_parked();
+        // A line for each server; only those of the agents stop one by one.
+        assert!(!shown(cx, "server-chat"));
+        let server = |lane, model: Option<&str>| Served {
+            lane,
+            backend: lane,
+            model: model.map(Into::into),
+            bytes: Some(1 << 30),
+            uptime: Some("01:00".into()),
+            ..Served::default()
+        };
+        for lanes in [
+            vec![],
+            vec![server(Some(Backend::Npu), Some("tiny"))],
+            vec![
+                server(Some(Backend::Npu), Some("tiny")),
+                server(Some(Backend::Cpu), None),
+            ],
+        ] {
+            let more = lanes.len();
+            view.update(cx, |v, cx| {
+                v.servers = std::iter::once(server(None, None)).chain(lanes).collect();
+                v.status.as_mut().unwrap().running = true;
+                assert_eq!(total_bytes(&v.servers), Some((1 + more as u64) << 30));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(shown(cx, "server-chat") && !shown(cx, "server-stop-chat"));
+            assert_eq!(shown(cx, "server-npu"), more > 0);
+            assert_eq!(shown(cx, "server-cpu"), more > 1);
+        }
+        let main = sandbox.env.server_cmds().unwrap();
+        let lane = Lane::new(&main, Backend::Npu);
+        let port = main.status().unwrap().port;
+        lane.start_on(Ok(port), "tiny").unwrap();
+        click(cx, "server-stop-npu");
+        settle(cx, |cx| !shown(cx, "server-npu"));
+        assert!(lane.seat().is_none());
 
         // Clearing asks twice; changing the range disarms it.
         click(cx, "stats-clear");

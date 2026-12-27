@@ -6,13 +6,22 @@ use std::ops::Range;
 pub enum Block {
     Heading(Inline),
     Paragraph(Inline),
-    Bullet { marker: String, text: Inline },
-    Code { language: String, code: String },
+    Bullet {
+        marker: String,
+        text: Inline,
+        /// How many lists it is inside of.
+        depth: usize,
+    },
+    Code {
+        language: String,
+        code: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Bold,
+    Italic,
     Code,
 }
 
@@ -23,7 +32,28 @@ pub struct Inline {
     pub spans: Vec<(Range<usize>, Style)>,
 }
 
-/// `**bold**` and `` `code` ``; an unmatched marker stays literal.
+/// Where the first `*italic*` of `rest` opens and how long it is; `before` is
+/// the character in front of `rest`. The stars of `2 * 3` and `a*b*c` are not.
+fn italic(rest: &str, before: Option<char>) -> Option<(usize, usize)> {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let around = |at: usize| {
+        let left = rest[..at].chars().next_back().or(before);
+        (left, rest[at + 1..].chars().next())
+    };
+    let stars: Vec<usize> = rest
+        .match_indices('*')
+        .map(|(at, _)| at)
+        .filter(|at| around(*at).0 != Some('*') && around(*at).1 != Some('*'))
+        .collect();
+    let opens = |at: &usize| !word(around(*at).0) && !space(around(*at).1);
+    let closes = |at: &usize| !space(around(*at).0) && !word(around(*at).1);
+    let first = stars.iter().position(opens)?;
+    let end = stars[first + 1..].iter().find(|at| closes(at))?;
+    Some((stars[first], end - stars[first] - 1))
+}
+
+/// `**bold**`, `*italic*` and `` `code` ``; an unmatched marker stays literal.
 pub fn inline(source: &str) -> Inline {
     let mut out = Inline::default();
     let mut rest = source;
@@ -35,6 +65,10 @@ pub fn inline(source: &str) -> Inline {
                 let len = rest[open + mark.len()..].find(mark)?;
                 (len > 0).then_some((open, len, mark.len(), style))
             })
+            .chain(
+                italic(rest, out.text.chars().next_back())
+                    .map(|(open, len)| (open, len, 1, Style::Italic)),
+            )
             .min_by_key(|(open, ..)| *open);
         let Some((open, len, mark, style)) = next else {
             out.text.push_str(rest);
@@ -51,11 +85,17 @@ pub fn inline(source: &str) -> Inline {
 fn bullet(line: &str) -> Option<(String, &str)> {
     let t = line.trim_start();
     if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-        return Some(("•".into(), rest));
+        return Some(("•".into(), rest.trim_start()));
     }
     let (number, rest) = t.split_once(". ")?;
     (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| (format!("{number}."), rest))
+        .then(|| (format!("{number}."), rest.trim_start()))
+}
+
+/// One line without its markers, for where there is room for no more.
+pub fn line(source: &str) -> String {
+    let text = bullet(source).map_or(source, |(_, text)| text);
+    inline(text.trim_start_matches('#').trim()).text
 }
 
 /// A Hugging Face model card reduced to what [`parse`] renders: no front
@@ -218,6 +258,14 @@ pub fn parse(source: &str) -> Vec<Block> {
             blocks.push(Block::Bullet {
                 marker,
                 text: inline(text),
+                // Two to four spaces a level, by the writer's habit.
+                depth: line
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .map(|c| if c == '\t' { 4 } else { 1 })
+                    .sum::<usize>()
+                    .div_ceil(4)
+                    .min(4),
             });
         } else {
             paragraph.push(line);
@@ -236,6 +284,44 @@ mod tests {
         assert_eq!(inline("a `` b").text, "a `` b");
         assert!(inline("a `` b").spans.is_empty());
         assert_eq!(bullet("foo. bar"), None);
+    }
+
+    #[test]
+    fn single_stars_are_italic_only_around_words() {
+        let i = inline("*Draft (one):* so **b** and *c*.");
+        assert_eq!(i.text, "Draft (one): so b and c.");
+        assert_eq!(
+            i.spans,
+            vec![
+                (0..12, Style::Italic),
+                (16..17, Style::Bold),
+                (22..23, Style::Italic)
+            ]
+        );
+        for plain in ["2 * 3 * 4", "a*b*c", "*open", "a * b", "*", "* *"] {
+            assert_eq!(inline(plain).text, plain);
+        }
+    }
+
+    #[test]
+    fn a_list_in_a_list_is_set_in() {
+        let item = |marker: &str, text: &str, depth| Block::Bullet {
+            marker: marker.into(),
+            text: inline(text),
+            depth,
+        };
+        assert_eq!(
+            parse("3.  **A:**\n    *   b\n  - c\n\t\t- d\n- e"),
+            [
+                item("3.", "**A:**", 0),
+                item("•", "b", 1),
+                item("•", "c", 1),
+                item("•", "d", 2),
+                item("•", "e", 0),
+            ]
+        );
+        assert_eq!(line("4.  **Plan:** *go*"), "Plan: go");
+        assert_eq!(line("## Title "), "Title");
     }
 
     #[test]

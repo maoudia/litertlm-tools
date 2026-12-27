@@ -335,6 +335,18 @@ pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// The name of an accelerator, always beside its icon.
+pub fn accelerator(backend: crate::engine::Backend, size: f32, ink: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .text_color(ink)
+        .child(icon(backend.id(), size, ink))
+        .child(backend.label())
+}
+
 /// Turns for as long as something is under way.
 pub fn spinner(id: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
     use gpui::{Animation, AnimationExt, Transformation, percentage};

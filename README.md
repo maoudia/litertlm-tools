@@ -191,7 +191,9 @@ keeps the command layer over `lmkit-core` and renders:
 | ![Models](docs/screenshots/models.png) | ![Downloads](docs/screenshots/downloads.png) |
 | ![Server page](docs/screenshots/server.png) | ![Logs](docs/screenshots/logs.png) |
 
-- **Status** — server state and Restart/Stop, token counts, time to first token
+- **Status** — server state and Restart/Stop, every server that runs (the
+  chat's, and one for each accelerator started in Agents) with its model, address
+  and memory, token counts, time to first token
   and generation speed (per session or all time), requests by hour, memory,
   GPU load, whether the Neural Engine is active, and uptime.
 - **Server** — listen on this computer, the local network or any address you

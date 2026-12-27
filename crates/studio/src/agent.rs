@@ -312,7 +312,8 @@ impl std::io::Write for Written<'_> {
         self.text.extend_from_slice(piece);
         let text = String::from_utf8_lossy(&self.text);
         if let Some(line) = text.lines().rfind(|line| !line.trim().is_empty()) {
-            self.watch.amend(|_| cut(line.trim(), SHOWN));
+            self.watch
+                .amend(|_| cut(&crate::markdown::line(line), SHOWN));
         }
         Ok(piece.len())
     }

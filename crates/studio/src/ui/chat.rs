@@ -851,26 +851,6 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Reload the model on another accelerator.
-    fn switch_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
-        let Some(library) = self.library.clone() else {
-            return;
-        };
-        let id = crate::ui::active_model(cx)
-            .map(|spec| engine::split_spec(&spec).0.to_string())
-            .or_else(|| library.read(cx).rows.first().map(|row| row.id.clone()));
-        let Some(id) = id else {
-            self.state.error = Some("No models yet. Get one in Downloads.".into());
-            cx.notify();
-            return;
-        };
-        library.update(cx, |library, cx| {
-            library.choice.insert(id.clone(), backend);
-            library.load_model(id, cx);
-        });
-        cx.notify();
-    }
-
     /// Escape closes an open menu first, then stops the reply.
     pub fn escape(&mut self, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
@@ -1385,6 +1365,10 @@ fn code_block(
         }))
 }
 
+/// Where the block ids of reasoning begin, past those of replies and of what
+/// agents answer.
+const THOUGHTS: usize = 2_000_000;
+
 /// `previews` is where HTML blocks can be shown as pages, if anywhere.
 pub(crate) fn reply(
     message: usize,
@@ -1405,10 +1389,14 @@ pub(crate) fn reply(
                     .child(styled(&t, theme))
                     .into_any_element(),
                 Block::Paragraph(t) => div().child(styled(&t, theme)).into_any_element(),
-                Block::Bullet { marker, text } => div()
+                Block::Bullet {
+                    marker,
+                    text,
+                    depth,
+                } => div()
                     .flex()
                     .gap_2()
-                    .pl_2()
+                    .pl(px(8. + 20. * depth as f32))
                     .child(div().flex_none().text_color(theme.muted).child(marker))
                     .child(div().flex_1().min_w_0().child(styled(&text, theme)))
                     .into_any_element(),
@@ -1429,6 +1417,10 @@ fn highlight(style: Style, theme: &Theme) -> HighlightStyle {
     match style {
         Style::Bold => HighlightStyle {
             font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        },
+        Style::Italic => HighlightStyle {
+            font_style: Some(gpui::FontStyle::Italic),
             ..Default::default()
         },
         Style::Code => HighlightStyle {
@@ -1509,7 +1501,7 @@ fn turn(
             (thought(n) || line.is_some()).then(|| format!("Thought for {n} tokens"))
         }
         // Its last line, live, for as long as it says nothing else.
-        (None, Some(line)) if content.is_empty() => Some(line.trim().to_string()),
+        (None, Some(line)) if content.is_empty() => Some(markdown::line(line)),
         (None, line) => line.map(|_| "Thought".into()),
     };
     row.map(|this| {
@@ -1559,7 +1551,7 @@ fn turn(
                             .border_color(theme.field_border)
                             .text_sm()
                             .text_color(theme.muted)
-                            .child(text)
+                            .child(reply(THOUGHTS + i, &text, theme, None))
                     }))
             }))
             .children(if !content.is_empty() {
@@ -1944,40 +1936,6 @@ impl ChatView {
                     )
                 })),
         )
-    }
-
-    /// The accelerator of the loaded model; a click reloads on another.
-    fn backend_toggle(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let active = crate::ui::active_model(cx);
-        let (id, current) = active
-            .as_deref()
-            .map(engine::split_spec)
-            .map_or((None, None), |(id, backend)| (Some(id), backend));
-        let runs = self.library.as_ref().map_or(&Backend::AUTO[..], |library| {
-            let library = library.read(cx);
-            let first = library.rows.first().map(|row| row.id.as_str());
-            id.or(first).map_or(&Backend::AUTO, |id| library.runs(id))
-        });
-        widgets::segmented(theme).children(runs.iter().map(|b| (*b, b.label())).map(
-            |(backend, label)| {
-                widgets::segment(
-                    format!("chat-{}", backend.id()),
-                    backend.id(),
-                    label,
-                    current == Some(backend),
-                    theme,
-                    cx.listener(move |this, _: &gpui::ClickEvent, _w, cx| {
-                        let loading = this
-                            .library
-                            .as_ref()
-                            .is_some_and(|l| l.read(cx).loading.is_some());
-                        if !loading && !this.state.busy && current != Some(backend) {
-                            this.switch_backend(backend, cx);
-                        }
-                    }),
-                )
-            },
-        ))
     }
 }
 
@@ -2406,7 +2364,6 @@ impl gpui::Render for ChatView {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(self.backend_toggle(&theme, cx))
                                     .child(self.project_chip(&theme, cx)),
                             )
                             .child(
@@ -2537,7 +2494,7 @@ impl gpui::Render for ChatView {
 
 /// A model without its publisher, which the picker already lists: the chat
 /// bar has one line to fit in.
-fn short(id: &str) -> &str {
+pub(in crate::ui) fn short(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
 
@@ -2835,7 +2792,7 @@ mod ui_tests {
         settle(cx, |cx| shown(cx, "on:pick-alpha"));
         assert!(!shown(cx, "on:pick-beta"));
         assert!(shown(cx, "on:pick-alpha-Auto") && !shown(cx, "on:pick-alpha-GPU"));
-        assert!(shown(cx, "on:chat-gpu") && !shown(cx, "on:chat-npu"));
+        assert!(shown(cx, "on:lit-gpu") && !shown(cx, "on:lit-npu"));
 
         click(cx, "chat-add");
         click(cx, "chat-preset");
@@ -2854,6 +2811,7 @@ mod ui_tests {
             highlight(Style::Bold, &theme).font_weight,
             Some(FontWeight::BOLD)
         );
+        assert!(highlight(Style::Italic, &theme).font_style.is_some());
         let code = highlight(Style::Code, &theme);
         assert_eq!(
             (code.color, code.background_color),
@@ -3754,30 +3712,15 @@ mod ui_tests {
         assert!(!shown(cx, "pick-load-alpha"));
         click(cx, "chat-model");
 
-        // Nor is there anything to switch.
-        click(cx, "chat-gpu");
-        assert!(view.read_with(cx, |v, _| v.state.error.is_none()));
-
         sandbox.models(&[]);
         let library = with_library(&sandbox, &view, cx);
         click(cx, "chat-model");
         assert!(!shown(cx, "pick-load-alpha"), "only the hint");
         click(cx, "chat-model");
-        // Picking an accelerator with no model at all explains itself.
-        click(cx, "chat-gpu");
-        assert!(view.read_with(cx, |v, _| {
-            v.state.error.as_ref().unwrap().contains("Downloads")
-        }));
-
-        // With a library and nothing loaded, the first model is the one.
         sandbox.models(&["alpha"]);
         click(cx, "chat-model");
-        click(cx, "chat-npu");
-        settle(cx, |cx| library.read_with(cx, |l, _| l.loading.is_none()));
-        assert_eq!(
-            cx.update(|_, cx| crate::ui::active_model(cx)),
-            Some("alpha,npu".into())
-        );
+        click(cx, "chat-panel");
+        click(cx, "chat-panel");
         cx.update(|_, cx| crate::ui::set_active_model(None, &sandbox.state(), cx));
         assert!(
             !shown(cx, "pick-load-alpha"),
@@ -3810,31 +3753,6 @@ mod ui_tests {
         click(cx, "chat-model");
         assert!(shown(cx, "pick-load-alpha"));
         click(cx, "chat-model");
-
-        // The header switch reloads on another accelerator, not the same one.
-        click(cx, "chat-cpu");
-        assert!(library.read_with(cx, |l, _| l.loading.is_none()));
-        click(cx, "chat-npu");
-        settle(cx, |cx| library.read_with(cx, |l, _| l.loading.is_none()));
-        assert_eq!(active(cx), Some("alpha,npu".into()));
-        // While a load or a reply runs, the switch waits.
-        library.update(cx, |l, cx| {
-            l.loading = Some("alpha".into());
-            cx.notify();
-        });
-        cx.run_until_parked();
-        click(cx, "chat-gpu");
-        library.update(cx, |l, cx| {
-            l.loading = None;
-            cx.notify();
-        });
-        view.update(cx, |v, cx| {
-            v.state.busy = true;
-            cx.notify();
-        });
-        cx.run_until_parked();
-        click(cx, "chat-gpu");
-        assert_eq!(active(cx), Some("alpha,npu".into()));
 
         // A model loaded without a named accelerator shows its id alone.
         cx.update(|_, cx| crate::ui::set_active_model(Some("alpha".into()), &sandbox.state(), cx));

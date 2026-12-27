@@ -183,6 +183,46 @@ pub fn stop_all(main: &ServerCmds) -> Result<(), String> {
     stopped.into_iter().try_for_each(|one| one.map(|_| ()))
 }
 
+/// One `litert-lm` server this app runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Served {
+    /// The lane it is; none for the main server, which the chat uses.
+    pub lane: Option<Backend>,
+    /// Where its model is; none when that is not known.
+    pub backend: Option<Backend>,
+    /// The id of its model; none while there is none yet.
+    pub model: Option<String>,
+    pub address: String,
+    pub bytes: Option<u64>,
+    pub uptime: Option<String>,
+}
+
+/// Every server that runs now, the main one first.
+pub fn served(main: &ServerCmds) -> Vec<Served> {
+    let one = |cmds: &ServerCmds, pid: u32, lane, spec: Option<String>| {
+        let status = cmds.status().ok()?;
+        let (id, backend) = spec.as_deref().map(engine::split_spec).unzip();
+        let (bytes, uptime) = crate::ui::system::process(pid);
+        Some(Served {
+            lane,
+            backend: lane.or(backend.flatten()),
+            model: id.map(String::from),
+            address: format!("{}:{}", status.host, status.port),
+            bytes,
+            uptime,
+        })
+    };
+    let first = main.status().ok().and_then(|status| {
+        let spec = engine::read_active(&main.state_dir);
+        one(main, status.pid?, None, spec)
+    });
+    let lanes = all(main).into_iter().filter_map(|lane| {
+        let pid = lane.pid()?;
+        one(&lane.cmds, pid, Some(lane.backend), lane.model())
+    });
+    first.into_iter().chain(lanes).collect()
+}
+
 /// The models `backend` can run, builds made for it alone first.
 pub fn fitting(rows: &[ModelRow], backend: Backend) -> Vec<String> {
     let mut fit: Vec<&ModelRow> = rows.iter().filter(|r| r.runs.contains(&backend)).collect();
@@ -364,6 +404,18 @@ mod tests {
             assert_eq!(got.spec, "alpha,npu");
             assert_eq!(lane.seat(), Some(got));
             assert!(!main.status().unwrap().running, "the main one is untouched");
+            let seen = served(&main);
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].lane, Some(Backend::Npu));
+            assert_eq!(seen[0].model.as_deref(), Some("alpha"));
+            // The main server comes first, once it runs.
+            main.start(None).unwrap();
+            assert_eq!(served(&main)[0].model, None, "it has no model yet");
+            engine::write_active(&main.state_dir, Some("beta,cpu"));
+            let seen = served(&main);
+            assert_eq!((seen.len(), seen[0].lane), (2, None));
+            assert_eq!(seen[0].backend, Some(Backend::Cpu));
+            assert_eq!(seen[0].model.as_deref(), Some("beta"));
             stop_all(&main).unwrap();
             assert_eq!(lane.seat(), None);
             assert_eq!(lane.model().as_deref(), Some("alpha"), "remembered");

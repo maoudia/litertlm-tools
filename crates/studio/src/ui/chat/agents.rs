@@ -404,7 +404,7 @@ impl ChatView {
         };
         widgets::chip(
             "chat-lanes",
-            "cpu",
+            "fork",
             "Models at work on each accelerator",
             label.into(),
             kind,
@@ -416,25 +416,20 @@ impl ChatView {
         )
         .children(Backend::AUTO.map(|backend| {
             let lit = chat == Some(backend) || self.agents.posts[backend as usize].seat.is_some();
-            div()
+            let (ink, fill, edge) = if lit {
+                (theme.on_accent, theme.accent, theme.accent)
+            } else {
+                (theme.muted, theme.card, theme.border)
+            };
+            widgets::accelerator(backend, 12., ink)
                 .relative()
                 .px_1p5()
                 .rounded_full()
                 .border_1()
+                .border_color(edge)
+                .bg(fill)
                 .text_xs()
-                .map(|this| {
-                    if lit {
-                        this.bg(theme.accent)
-                            .border_color(theme.accent)
-                            .text_color(theme.on_accent)
-                    } else {
-                        this.bg(theme.card)
-                            .border_color(theme.border)
-                            .text_color(theme.muted)
-                    }
-                })
                 .children(widgets::mark(lit, format!("on:lit-{}", backend.id())))
-                .child(backend.label())
         }))
     }
 
@@ -630,7 +625,7 @@ impl ChatView {
             .min_w_0()
             .p_3()
             .gap_2()
-            .child(div().font_weight(FontWeight::BOLD).child(backend.label()))
+            .child(widgets::accelerator(backend, 16., theme.fg).font_weight(FontWeight::BOLD))
             .child(
                 div()
                     .debug_selector(move || format!("lane-{id}-{word}"))
