@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod chat;
 pub mod engine;
 pub mod integrations;
+pub mod lanes;
 pub mod record;
 pub use chat::{ChatBridge, ChatCmds, ChatEvent, ChatRequest, Emitter};
 

@@ -221,8 +221,9 @@ pub fn builtin(enabled: &Enabled) -> Vec<Value> {
             crate::agent::TOOL,
             "Hand a self-contained task to a helper with a fresh, empty memory. Use it \
              for work that reads or runs a lot (searching files, several commands) so \
-             this conversation stays short. Describe the task completely: it sees \
-             nothing else. It returns a short answer.",
+             this conversation stays short. For independent tasks, call it several \
+             times in the same reply: they run at the same time. Describe each task \
+             completely: it sees nothing else. It returns a short answer.",
             strings(&[("task", "The whole task, with every detail the helper needs")]),
         ));
     }

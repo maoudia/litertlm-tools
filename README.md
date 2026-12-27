@@ -23,7 +23,7 @@ Run open models such as [Gemma 4](https://huggingface.co/litert-community) on
 your own computer, on its GPU, NPU or CPU, with the
 [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) server. `lmkit` is the
 command line; **LMKit Studio** is the native desktop app, with chat, tools,
-helpers, a terminal and model downloads. Both drive the same server.
+agents, a terminal and model downloads. Both drive the same server.
 
 ```bash
 lmkit model import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm gemma4-e2b
@@ -44,9 +44,9 @@ lmkit stop                         # terminate it
 - **Model registry management** — import from Hugging Face, list, rename,
   delete; all passed through to `litert-lm` with its raw output.
 - **Desktop app** — LMKit Studio (GPUI, native): serving statistics, chat with
-  thinking levels and voice, tools, helpers for big tasks, web search, MCP
-  servers, skills, local and SSH terminals, projects, model downloads, harness
-  integrations and logs.
+  thinking levels and voice, tools, agents that work side by side on the GPU,
+  NPU and CPU, web search, MCP servers, skills, local and SSH terminals,
+  projects, model downloads, harness integrations and logs.
 - **One shared core** — `lmkit-core` holds the process supervisor, OpenAI
   client, config and logs, with no CLI or GUI dependencies. The CLI and the
   studio share it and one `~/.lmkit` state.
@@ -140,10 +140,11 @@ flowchart TB
     subgraph tools["Studio tools, run only when allowed"]
         SHELL["Files, shell<br/>local and SSH terminals"]
         EXT["Web search · MCP servers · skills"]
-        HELPER["Helpers<br/>own context window"]
+        AGENTS["Agents<br/>own context window each"]
     end
     subgraph device["On your machine"]
         SERVER["litert-lm server<br/>127.0.0.1:9379"]
+        LANES["Lanes, one more litert-lm server each<br/>127.0.0.1, a free port"]
         HW["GPU · NPU · CPU"]
         STATE[("~/.lmkit<br/>config · logs · pid")]
     end
@@ -153,11 +154,14 @@ flowchart TB
     STUDIO --> CORE
     STUDIO --> SHELL
     STUDIO --> EXT
-    STUDIO --> HELPER
-    HELPER -->|same model| SERVER
+    STUDIO --> AGENTS
+    STUDIO -->|start and stop| LANES
+    AGENTS -->|first| LANES
+    AGENTS -->|when the lanes are busy| SERVER
     CORE -->|OpenAI-compatible HTTP| SERVER
     CORE <--> STATE
     SERVER --> HW
+    LANES -->|one accelerator each| HW
     HF -->|model downloads| SERVER
 
     classDef you fill:#2563eb,stroke:#1e40af,color:#fff
@@ -167,8 +171,8 @@ flowchart TB
     classDef cloud fill:#facc15,stroke:#a16207,color:#111
     class CLI,STUDIO you
     class CORE core
-    class SHELL,EXT,HELPER tool
-    class SERVER,HW,STATE local
+    class SHELL,EXT,AGENTS tool
+    class SERVER,LANES,HW,STATE local
     class HF cloud
 ```
 
@@ -219,11 +223,12 @@ keeps the command layer over `lmkit-core` and renders:
   one line each; a click shows the arguments and result, or the pages a search
   found, in the side panel. **Search**, **Tools** (files and shell), **MCP**
   and **Skills** are on the chat bar; attachments and presets are behind **+**.
-  **Helpers** (in Tools) lets the model hand a big task to a helper that works
-  in a window of its own, on the same model, and returns a short answer; a
-  helper's calls follow the same approval rules: what the chat would ask
-  about, the helper's card asks (Allow once or Deny). While it works, its
-  card lists its steps and has a **Stop** button.
+  **Agents** (in Tools) lets the model hand big tasks to agents. Each works in
+  a window of its own and returns a short answer, and several can work at the
+  same time ([how](#agents-on-the-gpu-npu-and-cpu-at-once)). An agent's calls
+  follow the same approval rules: what the chat would ask about, the agent's
+  card asks (Allow once or Deny). While it works, its card shows the
+  accelerator, the speed and its steps, and has a **Stop** button.
   The context meter (used / maximum) sits at the top, and marks beside the
   transcript preview each question and jump to it. A reply can be branched into
   a new chat. Voice needs `ffmpeg` and a
@@ -267,6 +272,32 @@ keeps the command layer over `lmkit-core` and renders:
 - **Projects** — a folder the chat works in: its `AGENTS.md` or `CLAUDE.md`
   goes with the request, its chats are listed together, and projects known to
   Claude Code, opencode and Codex can be picked.
+
+### Agents on the GPU, NPU and CPU at once
+
+The chat uses one accelerator. The **Agents** tab of the side panel can start
+one more model on each of the others, so all three work at the same time. The
+button beside the context meter shows which ones are running and opens the tab.
+
+1. Pick a model for each accelerator and press **Start**, or **Start all**.
+   Each one runs as a `litert-lm` server of its own (a lane), which only this
+   computer can reach. It keeps its model in memory until you press **Stop**,
+   and stays on when the app closes.
+2. Write one task per line (`Shift+Enter` adds a line) and press **Run**. Each
+   line goes to its own agent. Tasks beyond the number of models wait their turn.
+3. Read, copy or add an answer to your message. Answers stay until you remove
+   them or close the window.
+
+There is at most one model per accelerator: when the chat moves to one that
+runs a lane, that lane stops.
+
+This raises the total throughput, not the speed of one answer. Measured on a
+Mac with an M3 Max:
+
+| At work | GPU | NPU | CPU | Total |
+| --- | --- | --- | --- | --- |
+| GPU alone | 106 tok/s | | | 106 tok/s |
+| All three | 105 tok/s | 51 tok/s | 44 tok/s | 200 tok/s |
 
 ### What the model may run
 

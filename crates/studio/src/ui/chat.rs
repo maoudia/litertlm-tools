@@ -32,10 +32,11 @@ use crate::ui::emitter::GpuiEmitter;
 use crate::ui::models::ModelsView;
 use crate::ui::syntax;
 use crate::ui::text_input::{TextInput, TextInputEvent};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, PANEL, Theme};
 use crate::ui::webview;
 use crate::ui::widgets::{self, Kind};
 
+mod agents;
 mod bar;
 mod files;
 mod grid;
@@ -75,6 +76,8 @@ enum Menu {
     Skills,
     Mcp,
     Projects,
+    /// The models an accelerator can run, in the Agents tab.
+    Lane(Backend),
     /// What the + button offers.
     Add,
     /// How much the model thinks.
@@ -231,8 +234,12 @@ pub struct ChatView {
     pub params: Option<Entity<crate::ui::params::ParamsView>>,
     /// The reply whose token count is open.
     usage_open: Option<usize>,
-    /// What the running helper is doing.
-    helper: crate::agent::Watch,
+    /// What each agent the model called is doing, by the id of its call.
+    helpers: std::collections::HashMap<String, crate::agent::Watched>,
+    /// Shares the loaded models between agents.
+    pool: crate::lanes::Pool,
+    /// The Agents tab: a model on each accelerator, and the work given there.
+    agents: agents::Agents,
     /// Replies whose reasoning is unfolded.
     thought_open: std::collections::HashSet<usize>,
     /// HTML blocks switched between their code and their page.
@@ -350,7 +357,9 @@ impl ChatView {
             voice_model: state_dir.as_deref().and_then(voice::load),
             params: None,
             usage_open: None,
-            helper: Default::default(),
+            helpers: Default::default(),
+            pool: Default::default(),
+            agents: agents::Agents::new(cx),
             thought_open: Default::default(),
             flipped: Default::default(),
             rail_hover: None,
@@ -370,6 +379,8 @@ impl ChatView {
     pub fn attach_library(&mut self, library: Entity<ModelsView>, cx: &mut Context<Self>) {
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         self.library = Some(library);
+        // Lanes the last session left running.
+        self.watch_lanes(cx);
     }
 
     /// Drain the event channel into the reducer (called once by the shell).
@@ -1303,7 +1314,7 @@ fn code_block(
         .is_some_and(|p| p.newest != p.flipped.contains(&at));
     div()
         .overflow_hidden()
-        .rounded_lg()
+        .rounded(INNER)
         .border_1()
         .border_color(theme.border)
         .bg(theme.bg)
@@ -1422,7 +1433,7 @@ fn attachment_view(a: &Attachment, theme: &Theme) -> gpui::AnyElement {
         return gpui::img(a.path.clone())
             .max_w(px(260.))
             .max_h(px(200.))
-            .rounded_lg()
+            .rounded(INNER)
             .into_any_element();
     }
     let name = a.name();
@@ -1433,10 +1444,10 @@ fn attachment_view(a: &Attachment, theme: &Theme) -> gpui::AnyElement {
         .items_center()
         .px_2()
         .py_1()
-        .rounded_lg()
-        .bg(theme.accent_soft)
+        .rounded_full()
+        .bg(theme.person_soft)
         .text_xs()
-        .child(widgets::icon(attachment_icon(a.kind), 13., theme.accent))
+        .child(widgets::icon(attachment_icon(a.kind), 13., theme.person))
         .child(a.name())
         .into_any_element()
 }
@@ -1465,8 +1476,8 @@ fn turn(
                     .max_w(gpui::relative(0.85))
                     .px_4()
                     .py_2()
-                    .rounded_xl()
-                    .bg(theme.hover)
+                    .rounded(PANEL)
+                    .bg(theme.person_soft)
                     .child(m.content),
             );
     }
@@ -1963,7 +1974,7 @@ fn menu_panel(theme: &Theme) -> gpui::Div {
         .flex_none()
         .gap_1()
         .p_2()
-        .rounded_xl()
+        .rounded(PANEL)
         .border_1()
         .border_color(theme.field_border)
         .bg(theme.card)
@@ -2194,7 +2205,7 @@ impl gpui::Render for ChatView {
             Some(Menu::Tools) => Some(self.tools_menu(&theme, cx)),
             Some(Menu::Skills) => Some(self.skills_menu(&theme, cx)),
             Some(Menu::Mcp) => Some(self.mcp_menu(&theme, cx)),
-            Some(Menu::Projects) => None,
+            Some(Menu::Projects | Menu::Lane(_)) => None,
             Some(Menu::Add) => Some(self.add_menu(&theme, cx)),
             Some(Menu::Think) => Some(self.thinking_menu(&theme, cx)),
             None => None,
@@ -2203,7 +2214,9 @@ impl gpui::Render for ChatView {
             .id("chat-composer")
             // A click anywhere else puts the open menu away.
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if this.menu != Some(Menu::Projects) && this.menu.take().is_some() {
+                // Those two are not the composer's and close themselves.
+                let elsewhere = matches!(this.menu, Some(Menu::Projects | Menu::Lane(_)));
+                if !elsewhere && this.menu.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -2229,7 +2242,7 @@ impl gpui::Render for ChatView {
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .rounded_2xl()
+                    .rounded(PANEL)
                     .border_1()
                     .border_color(theme.field_border)
                     .bg(theme.field)
@@ -2376,6 +2389,7 @@ impl gpui::Render for ChatView {
                                     .justify_end()
                                     .ml_auto()
                                     .gap_2()
+                                    .child(self.lanes_chip(&theme, cx))
                                     .children(self.fill(cx).map(|fill| {
                                         widgets::button(
                                             "chat-context",
@@ -2916,6 +2930,15 @@ mod ui_tests {
         view.update(cx, |v, cx| v.attach_library(library.clone(), cx));
         cx.run_until_parked();
         library
+    }
+
+    fn open_with_library<'a>(
+        sandbox: &Sandbox,
+        cx: &'a mut TestAppContext,
+    ) -> (View, &'a mut VisualTestContext) {
+        let (view, cx) = open(sandbox, cx);
+        with_library(sandbox, &view, cx);
+        (view, cx)
     }
 
     fn answered(view: &View, cx: &mut VisualTestContext) {
@@ -4526,12 +4549,70 @@ mod ui_tests {
             running: true,
         }];
         set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
-        view.update(cx, |v, _| v.helper.log("ran read_file".into()));
+        let watch = crate::agent::Watch::default();
+        watch.log("ran read_file".into());
+        view.update(cx, |v, _| {
+            v.helpers
+                .insert("c".into(), crate::agent::Watched(watch.clone()))
+        });
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!(shown(cx, "helper-stop-1-0"));
         click(cx, "helper-stop-1-0");
-        assert!(view.read_with(cx, |v, _| v.helper.stopped()));
+        assert!(watch.stopped());
+    }
+
+    #[gpui::test]
+    fn an_agent_keeps_to_the_window_of_the_model_it_works_on(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let base = sandbox.state().join("cli");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"models":{"alpha":{"max_num_tokens":8192}}}"#,
+        )
+        .unwrap();
+        view.update(cx, |v, _| v.cli_base = Some(base));
+        for (spec, window) in [("alpha,cpu", Some(8192)), ("beta,cpu", None)] {
+            cx.update(|_, cx| crate::ui::set_active_model(Some(spec.into()), &sandbox.state(), cx));
+            let config = view.read_with(cx, |v, cx| v.agent_config(Default::default(), cx));
+            assert_eq!(config.windows.get(spec).copied(), window);
+        }
+    }
+
+    #[gpui::test]
+    fn leaving_the_chat_stops_its_agents_and_new_rules_reach_them(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let mut reply = msg(Role::Assistant, "");
+        reply.calls = vec![crate::chat_state::Call {
+            call: lmkit_core::openai::ToolCall {
+                id: "c".into(),
+                name: crate::agent::TOOL.into(),
+                arguments: r#"{"task":"look"}"#.into(),
+            },
+            result: None,
+            running: true,
+        }];
+        set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
+        let watch = crate::agent::Watch::default();
+        let beat = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(400));
+            cx.run_until_parked();
+        };
+        view.update(cx, |v, cx| {
+            v.helpers
+                .insert("c".into(), crate::agent::Watched(watch.clone()));
+            v.follow(cx);
+            v.keep(cx);
+        });
+        beat(cx);
+        assert!(!watch.stopped(), "its card is on screen");
+        view.update(cx, |v, cx| v.new_chat(cx));
+        beat(cx);
+        assert!(watch.stopped(), "its accelerator is free again");
     }
 
     #[gpui::test]
@@ -4549,7 +4630,11 @@ mod ui_tests {
             running: true,
         }];
         set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
-        let watch = view.read_with(cx, |v, _| v.helper.clone());
+        let watch = crate::agent::Watch::default();
+        view.update(cx, |v, _| {
+            v.helpers
+                .insert("c".into(), crate::agent::Watched(watch.clone()))
+        });
         let asked = std::thread::spawn({
             let watch = watch.clone();
             move || watch.ask_for_test("run_command")
@@ -4620,6 +4705,289 @@ mod ui_tests {
             view.read_with(cx, |v, _| v.state.msgs.last().unwrap().content
                 == "All done")
         );
+    }
+
+    /// A lane that answers on the sandbox's stand-in server.
+    fn fake_lane(lane: &crate::lanes::Lane, id: &str) -> Result<crate::lanes::Seat, String> {
+        let main = lane.cmds.state_dir.ancestors().nth(2).unwrap();
+        let config = lmkit_core::config::load(&lmkit_core::config::path(main))?;
+        lane.start_on(Ok(config.port.unwrap()), id)
+    }
+
+    /// The Agents tab open, with models for every accelerator.
+    fn agents_tab<'a>(
+        sandbox: &Sandbox,
+        cx: &'a mut TestAppContext,
+    ) -> (View, Entity<ModelsView>, &'a mut VisualTestContext) {
+        let (view, cx) = open(sandbox, cx);
+        view.update(cx, |v, _| v.agents.start = fake_lane);
+        let library = with_library(sandbox, &view, cx);
+        library.update(cx, |l, cx| {
+            let row = |id: &str, runs| engine::ModelRow {
+                id: id.into(),
+                size: String::new(),
+                modified: String::new(),
+                runs,
+            };
+            l.rows = vec![
+                row("org/alpha", &[Backend::Gpu, Backend::Cpu][..]),
+                row("beta", &[Backend::Cpu, Backend::Gpu]),
+                row("tiny", &[Backend::Npu]),
+            ];
+            cx.notify();
+        });
+        click(cx, "chat-lanes");
+        assert!(shown(cx, "on:panel-agents"));
+        (view, library, cx)
+    }
+
+    fn move_chat(sandbox: &Sandbox, spec: Option<&str>, cx: &mut VisualTestContext) {
+        let spec = spec.map(str::to_string);
+        cx.update(|_, cx| crate::ui::set_active_model(spec, &sandbox.state(), cx));
+        cx.run_until_parked();
+    }
+
+    fn main_of(sandbox: &Sandbox) -> crate::ServerCmds {
+        sandbox.env.server_cmds().unwrap()
+    }
+
+    fn seated(view: &View, cx: &mut VisualTestContext) -> Vec<Backend> {
+        view.read_with(cx, |v, cx| v.seats(cx).iter().map(|s| s.backend).collect())
+    }
+
+    fn give(view: &View, text: &str, cx: &mut VisualTestContext) {
+        let tasks = view.read_with(cx, |v, _| v.agents.tasks());
+        tasks.update(cx, |t, cx| t.set_content(text, cx));
+        cx.run_until_parked();
+        click(cx, "agents-run");
+    }
+
+    /// Let the time between two looks at the lanes pass.
+    fn later(cx: &mut VisualTestContext) {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn lanes_start_together_beside_the_chat_and_stop(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        move_chat(&sandbox, Some("org/alpha,gpu"), cx);
+        // The chat's accelerator has nothing to start or stop.
+        assert!(shown(cx, "lane-gpu-Chat") && !shown(cx, "lane-start-gpu"));
+        assert!(shown(cx, "on:lit-gpu") && !shown(cx, "on:lit-npu"));
+        assert_eq!(seated(&view, cx), [Backend::Gpu]);
+        view.update(cx, |v, cx| {
+            v.agents.set_phase(Backend::Npu, true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        later(cx);
+        assert!(shown(cx, "lane-npu-Starting") && shown(cx, "off:lane-start-npu"));
+        view.update(cx, |v, cx| {
+            v.agents.set_phase(Backend::Npu, false);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        click(cx, "lanes-start");
+        settle(cx, |cx| {
+            shown(cx, "lane-npu-Ready") && shown(cx, "lane-cpu-Ready")
+        });
+        assert!(shown(cx, "off:lanes-start") && shown(cx, "on:lit-npu"));
+        // The lanes first, the chat's own model last.
+        let all = [Backend::Npu, Backend::Cpu, Backend::Gpu];
+        assert_eq!(seated(&view, cx), all);
+
+        click(cx, "lane-stop-npu");
+        settle(cx, |cx| shown(cx, "lane-npu-Off"));
+        assert_eq!(seated(&view, cx), [Backend::Cpu, Backend::Gpu]);
+        click(cx, "lanes-stop");
+        settle(cx, |cx| shown(cx, "lane-cpu-Off"));
+        assert!(!shown(cx, "lanes-stop"));
+
+        // Closed with everything off, no one looks at the lanes any more.
+        click(cx, "panel-close");
+        later(cx);
+        assert!(view.read_with(cx, |v, _| !v.agents.looks()));
+    }
+
+    #[gpui::test]
+    fn a_chat_that_moves_onto_a_running_lane_stops_it(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        click(cx, "lane-start-cpu");
+        settle(cx, |cx| shown(cx, "lane-cpu-Ready"));
+        move_chat(&sandbox, Some("beta,cpu"), cx);
+        settle(cx, |_| {
+            let lane = crate::lanes::Lane::new(&main_of(&sandbox), Backend::Cpu);
+            lane.seat().is_none()
+        });
+        settle(cx, |cx| shown(cx, "lane-cpu-Chat"));
+        assert_eq!(seated(&view, cx), [Backend::Cpu], "the chat's own");
+    }
+
+    #[gpui::test]
+    fn a_lane_left_running_is_found_again_and_a_dead_one_is_off(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let lane = crate::lanes::Lane::new(&main_of(&sandbox), Backend::Npu);
+        fake_lane(&lane, "tiny").unwrap();
+        let (_, cx) = open_with_library(&sandbox, cx);
+        settle(cx, |cx| shown(cx, "on:lit-npu"));
+        lane.stop().unwrap();
+        settle(cx, |cx| {
+            later(cx);
+            !shown(cx, "on:lit-npu")
+        });
+    }
+
+    #[gpui::test]
+    fn a_lane_that_fails_says_why_and_can_be_started_again(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        view.update(cx, |v, _| {
+            v.agents.start = |_, id| Err(format!("{id} could not load"))
+        });
+        // Another model than the first one offered.
+        click(cx, "lane-model-cpu");
+        assert!(shown(cx, "lane-cpu-org/alpha"));
+        click(cx, "lane-cpu-beta");
+        assert!(!shown(cx, "lane-cpu-beta"), "picked");
+        click(cx, "lane-start-cpu");
+        settle(cx, |cx| shown(cx, "lane-cpu-Off"));
+        let error = view.read_with(cx, |v, _| v.agents.error(Backend::Cpu));
+        assert_eq!(error.as_deref(), Some("beta could not load"));
+        assert!(!shown(cx, "off:lane-start-cpu"));
+        for backend in ["gpu", "npu"] {
+            click(cx, format!("lane-model-{backend}"));
+            click(cx, "panel-agents");
+            assert!(view.read_with(cx, |v, _| v.menu.is_none()));
+        }
+    }
+
+    #[gpui::test]
+    fn without_a_model_there_is_nothing_to_start_or_to_ask(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, library, cx) = agents_tab(&sandbox, cx);
+        library.update(cx, |l, cx| {
+            l.rows.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(shown(cx, "lane-none-npu") && shown(cx, "off:lanes-start"));
+        assert!(shown(cx, "agents-why-not"));
+        view.update(cx, |v, cx| {
+            v.agents.tasks().update(cx, |t, cx| t.set_content("x", cx))
+        });
+        cx.run_until_parked();
+        assert!(shown(cx, "off:agents-run"));
+        view.update(cx, |v, cx| {
+            // Enter asks the same as the button.
+            v.agents.tasks().update(cx, |_, cx| {
+                cx.emit(TextInputEvent::Complete);
+                cx.emit(TextInputEvent::Submit);
+            });
+            v.start_lane(Backend::Gpu, cx);
+        });
+        cx.run_until_parked();
+        assert!(!shown(cx, "run-0") && shown(cx, "lane-gpu-Off"));
+    }
+
+    #[gpui::test]
+    fn each_line_is_a_task_and_its_answer_can_be_used(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        move_chat(&sandbox, Some("org/alpha,gpu"), cx);
+        click(cx, "lane-start-npu");
+        settle(cx, |cx| shown(cx, "lane-npu-Ready"));
+        give(&view, "count the files\n\n  read the log  ", cx);
+        settle(cx, |cx| shown(cx, "run-0-done") && shown(cx, "run-1-done"));
+        assert!(!shown(cx, "run-2"));
+        // In the order written, and the next batch on top of it.
+        let top = |cx: &mut VisualTestContext, id| cx.debug_bounds(id).unwrap().top();
+        assert!(top(cx, "run-0") < top(cx, "run-1"));
+        let asked: Vec<String> = sandbox.requests();
+        for task in ["count the files", "read the log"] {
+            assert!(asked.iter().any(|r| r.contains(task)), "{task}");
+        }
+        later(cx);
+
+        click(cx, "run-copy-0");
+        assert_eq!(clipboard(cx), "Hello **there**");
+        click(cx, "run-add-1");
+        assert_eq!(draft(&view, cx), "```\nHello **there**\n```\n");
+        click(cx, "run-remove-0");
+        assert!(!shown(cx, "run-0") && shown(cx, "run-1"));
+
+        sandbox.serve(|_| (500, r#"{"error":{"message":"out of memory"}}"#.into()));
+        give(&view, "one more", cx);
+        settle(cx, |cx| shown(cx, "run-2-failed"));
+        assert!(top(cx, "run-2") < top(cx, "run-1"));
+        crate::lanes::stop_all(&main_of(&sandbox)).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_task_at_work_shows_where_and_can_be_answered_or_stopped(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        move_chat(&sandbox, Some("org/alpha,gpu"), cx);
+        let watch = view.update(cx, |v, _| v.agents.pretend_run("look"));
+        let claim = view.read_with(cx, |v, cx| v.pool.claim(&v.seats(cx), || false).unwrap());
+        watch.sits(claim.seat.backend, Some(53.));
+        let asked = std::thread::spawn({
+            let watch = watch.clone();
+            move || watch.ask_for_test("run_command")
+        });
+        while watch.pending().is_none() {}
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(shown(cx, "lane-gpu-Working"));
+        assert!(!shown(cx, "run-copy-0"), "no answer yet");
+        let speed = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                [Backend::Gpu, Backend::Npu].map(|b| v.speed_on(b))
+            })
+        };
+        assert_eq!(speed(cx), [Some(53.), None]);
+        // One the chat's model called counts just the same.
+        let mut reply = msg(Role::Assistant, "");
+        reply.calls = vec![crate::chat_state::Call {
+            call: lmkit_core::openai::ToolCall {
+                id: "c".into(),
+                name: crate::agent::TOOL.into(),
+                arguments: "{}".into(),
+            },
+            result: None,
+            running: true,
+        }];
+        set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
+        let called = crate::agent::Watch::default();
+        called.sits(Backend::Npu, Some(40.));
+        view.update(cx, |v, _| {
+            v.helpers.insert("c".into(), crate::agent::Watched(called))
+        });
+        assert_eq!(speed(cx), [Some(53.), Some(40.)]);
+        click(cx, "helper-allow-run-0");
+        assert!(asked.join().unwrap());
+        click(cx, "helper-stop-run-0");
+        assert!(watch.stopped());
+        drop(claim);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(shown(cx, "lane-gpu-Chat"));
+    }
+
+    #[gpui::test]
+    fn every_tab_fits_beside_the_way_out(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (_, cx) = open(&sandbox, cx);
+        click(cx, "chat-panel");
+        let panel = cx.debug_bounds("side-panel").unwrap();
+        let close = cx.debug_bounds("panel-close").unwrap();
+        let last = cx.debug_bounds("panel-agents").unwrap();
+        assert!(last.right() <= close.left(), "{last:?} {close:?}");
+        assert!(close.right() <= panel.right(), "{close:?} {panel:?}");
     }
 
     #[gpui::test]

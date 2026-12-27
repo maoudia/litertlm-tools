@@ -11,7 +11,7 @@ use gpui::{
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style,
     TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point,
-    prelude::*, px, relative, rgba, size,
+    prelude::*, px, relative, size,
 };
 use unicode_segmentation::*;
 
@@ -804,7 +804,7 @@ impl Element for TextElement {
                 } else {
                     SharedString::default()
                 },
-                super::theme::Theme::new(cx).muted.opacity(0.6),
+                super::theme::Theme::new(cx).muted,
             )
         } else if masked {
             (BULLET.repeat(content.chars().count()).into(), style.color)
@@ -847,7 +847,7 @@ impl Element for TextElement {
             (
                 selection_rects(&lines, &selected_range, bounds, line_height)
                     .into_iter()
-                    .map(|rect| fill(rect, rgba(0x3311ff30)))
+                    .map(|rect| fill(rect, super::theme::Theme::new(cx).accent.opacity(0.25)))
                     .collect(),
                 None,
             )
@@ -904,7 +904,7 @@ impl Element for TextElement {
             let run = TextRun {
                 len: prepaint.ghost.len(),
                 font: style.font(),
-                color: super::theme::Theme::new(cx).muted.opacity(0.6),
+                color: super::theme::Theme::new(cx).muted,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -977,7 +977,7 @@ impl Render for TextInput {
                 this.border_1()
                     .border_color(theme.field_border)
                     .bg(theme.field)
-                    .rounded_md()
+                    .rounded(super::theme::INNER)
             })
             .text_color(super::theme::fg(cx))
             .line_height(px(24.))
@@ -993,6 +993,7 @@ impl Render for TextInput {
                     ))
                     .w_full()
                     .p(px(4.))
+                    .when(!self.bare, |this| this.px(px(10.)))
                     .child(TextElement { input: cx.entity() }),
             )
     }

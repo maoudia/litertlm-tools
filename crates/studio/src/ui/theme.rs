@@ -4,7 +4,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use gpui::{App, Hsla, WindowAppearance, rgb, rgba};
+use gpui::{App, Hsla, Pixels, WindowAppearance, px, rgb, rgba};
+
+/// The one shape: a control is a capsule (`rounded_full`), a panel takes
+/// `PANEL`, and what sits inside a panel takes `INNER`.
+pub const PANEL: Pixels = px(20.);
+pub const INNER: Pixels = px(12.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -68,7 +73,8 @@ fn dark(app: &App) -> bool {
     }
 }
 
-/// Pre-resolved palette for one frame.
+/// Pre-resolved palette for one frame. Blue (`accent`) is the model and what
+/// it does, orange (`person`) is what the user wrote: never the other way round.
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub bg: Hsla,
@@ -89,7 +95,8 @@ pub struct Theme {
     pub warn_bg: Hsla,
     pub field: Hsla,
     pub field_border: Hsla,
-    pub user_bubble: Hsla,
+    pub person: Hsla,
+    pub person_soft: Hsla,
     /// The groove of a segmented control, and its raised cell.
     pub track: Hsla,
     pub selected: Hsla,
@@ -103,29 +110,31 @@ impl Theme {
     fn palette(dark: bool) -> Self {
         let c = |light: u32, night: u32| -> Hsla { rgb(if dark { night } else { light }).into() };
         let a = |light: u32, night: u32| -> Hsla { rgba(if dark { night } else { light }).into() };
-        // Apple's system colours (Human Interface Guidelines).
+        // Blue-tinted neutrals. Every text colour reaches 4.5:1 on its grounds.
         Self {
-            bg: c(0xf5f5f7, 0x1e1e1e),
-            sidebar: c(0xebebed, 0x28282a),
-            fg: c(0x1d1d1f, 0xf5f5f7),
-            muted: c(0x6e6e73, 0x98989d),
-            accent: c(0x007aff, 0x0a84ff),
-            on_accent: c(0xffffff, 0xffffff),
-            accent_soft: a(0x007aff1a, 0x0a84ff33),
-            card: c(0xffffff, 0x2a2a2c),
-            hover: a(0x0000000a, 0xffffff12),
-            border: a(0x00000014, 0xffffff1a),
-            danger: c(0xd70015, 0xff453a),
-            danger_bg: a(0xff3b3018, 0xff453a2e),
-            ok: c(0x248a3d, 0x30d158),
-            ok_bg: a(0x34c75922, 0x30d1582e),
-            warn: c(0xb25000, 0xff9f0a),
-            warn_bg: a(0xff950022, 0xff9f0a2e),
-            field: c(0xffffff, 0x161618),
-            field_border: a(0x00000024, 0xffffff29),
-            user_bubble: c(0x007aff, 0x0a84ff),
-            track: a(0x0000000f, 0xffffff14),
-            selected: c(0xffffff, 0x636366),
+            bg: c(0xf4f5f9, 0x15171e),
+            sidebar: c(0xeaecf3, 0x1c1f28),
+            fg: c(0x1b1d26, 0xf0f1f6),
+            muted: c(0x585d6e, 0xa9aec0),
+            accent: c(0x2457c5, 0x8ab0ff),
+            on_accent: c(0xffffff, 0x0c1a38),
+            accent_soft: a(0x2457c51a, 0x5b8dff30),
+            card: c(0xffffff, 0x22252f),
+            hover: a(0x1b1d260c, 0xffffff12),
+            border: a(0x1b1d2618, 0xffffff1c),
+            danger: c(0xb3141f, 0xff8a85),
+            danger_bg: a(0xe5383b1a, 0xff5a552b),
+            ok: c(0x176b34, 0x5fd68a),
+            ok_bg: a(0x2ea84f22, 0x3ccf6e29),
+            // Yellow, so a warning is not taken for the person's orange.
+            warn: c(0x7a5200, 0xf5cb5c),
+            warn_bg: a(0xf2b20030, 0xf2b20029),
+            field: c(0xffffff, 0x181a22),
+            field_border: a(0x1b1d2630, 0xffffff30),
+            person: c(0x9c4007, 0xffa563),
+            person_soft: a(0xf0802e33, 0xf0802e47),
+            track: a(0x1b1d2612, 0xffffff14),
+            selected: c(0xffffff, 0x3a3f4e),
         }
     }
 }
@@ -144,6 +153,61 @@ mod tests {
         assert_ne!(light.bg, dark.bg);
         assert!(light.bg.l > light.fg.l);
         assert!(dark.bg.l < dark.fg.l);
+    }
+
+    #[test]
+    fn text_is_readable_on_every_ground() {
+        fn luminance(c: gpui::Rgba) -> f32 {
+            let [r, g, b] = [c.r, c.g, c.b].map(|v| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        for (mode, t) in [
+            ("light", Theme::palette(false)),
+            ("dark", Theme::palette(true)),
+        ] {
+            let check = |name: &str, text: Hsla, layers: &[Hsla]| {
+                let ground = layers[1..].iter().fold(layers[0], |g, l| g.blend(*l));
+                let (a, b) = (luminance(text.into()), luminance(ground.into()));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "{mode} {name}: {ratio:.2}");
+            };
+            check("primary button", t.on_accent, &[t.accent]);
+            check("open page", t.accent, &[t.sidebar, t.accent_soft]);
+            check("chosen segment", t.fg, &[t.selected]);
+            check("user bubble", t.fg, &[t.bg, t.person_soft]);
+            check("user bubble", t.fg, &[t.card, t.person_soft]);
+            check("user file", t.person, &[t.bg, t.person_soft]);
+            check("user file", t.person, &[t.card, t.person_soft]);
+            let levels = [
+                ("danger", t.danger, t.danger_bg),
+                ("warn", t.warn, t.warn_bg),
+                ("ok", t.ok, t.ok_bg),
+                ("accent", t.accent, t.accent_soft),
+                ("muted", t.muted, t.hover),
+            ];
+            for ground in [t.bg, t.sidebar, t.card, t.field] {
+                check("text", t.fg, &[ground]);
+                check("muted", t.muted, &[ground]);
+                check("other segment", t.muted, &[ground, t.track]);
+            }
+            for (name, text, soft) in levels {
+                check(name, text, &[t.selected]);
+                for ground in [t.bg, t.card] {
+                    check(name, text, &[ground]);
+                    check(name, text, &[ground, soft]);
+                    check(name, text, &[ground, t.hover]);
+                    check(name, text, &[ground, t.track]);
+                    // The time of a log line that is in trouble.
+                    check("muted on it", t.muted, &[ground, soft]);
+                }
+            }
+        }
     }
 
     #[test]

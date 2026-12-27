@@ -12,11 +12,14 @@ use super::{
     ChatView, Menu, Previews, Thinking, Turn, Written, block_id, code_block, menu_hint, menu_panel,
     menu_title, state_dir_of,
 };
+use crate::agent::{Watch, Watched};
 use crate::chat_state::{Call, Role};
+use crate::engine::{Backend, split_spec};
+use crate::lanes::{self, Seat};
 use crate::mcp;
 use crate::skills;
 use crate::tools::{self, Approval, Enabled, MAX_ROUNDS};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, PANEL, Theme};
 use crate::ui::widgets::{self, Kind};
 
 pub(super) fn brief(text: &str, chars: usize) -> String {
@@ -163,6 +166,9 @@ impl ChatView {
     pub(super) fn keep(&mut self, cx: &mut Context<Self>) {
         if let Some(Err(e)) = state_dir_of(&self.cmds).map(|dir| self.enabled.save(&dir)) {
             self.state.error = Some(format!("could not save the tool settings: {e}"));
+        }
+        for watched in self.helpers.values().chain(self.agents.working()) {
+            watched.0.follow_rules(&self.enabled);
         }
         cx.notify();
     }
@@ -351,7 +357,7 @@ impl ChatView {
                     .iter()
                     .any(|t| t["function"]["name"] == call.name.as_str())
         };
-        let context = self.tool_context(cx);
+        let context = self.tool_context();
         let free: Vec<String> = reply
             .calls
             .iter()
@@ -368,19 +374,62 @@ impl ChatView {
         }
     }
 
-    fn tool_context(&self, cx: &gpui::App) -> tools::Context {
-        let agent = self.cmds.as_ref().ok().and_then(|c| {
+    /// The accelerator the chat's own model is on, and its spec.
+    pub(super) fn chat_on(&self, cx: &gpui::App) -> Option<(Backend, String)> {
+        let spec = crate::ui::active_model(cx)?;
+        Some((split_spec(&spec).1.unwrap_or(Backend::Gpu), spec))
+    }
+
+    /// Where agents can work now: the lanes that run, then the chat's own
+    /// model, last so its warm cache is kept while there is another.
+    pub(super) fn seats(&self, cx: &gpui::App) -> Vec<Seat> {
+        let chat = self.cmds.as_ref().ok().and_then(|c| {
             let (host, port) = c.addr().ok()?;
-            Some(crate::agent::Config {
-                watch: self.helper.clone(),
+            let (backend, spec) = self.chat_on(cx)?;
+            Some(Seat {
+                backend,
                 host,
                 port,
-                model: crate::ui::active_model(cx)?,
-                window: self.saved("max_num_tokens", cx).unwrap_or(4096),
+                spec,
             })
         });
+        let taken = chat.as_ref().map(|seat| seat.backend);
+        let lanes = self.server(cx).map(|main| lanes::all(&main));
+        lanes
+            .into_iter()
+            .flatten()
+            // One model an accelerator: the chat's comes first.
+            .filter(|lane| Some(lane.backend) != taken)
+            .filter_map(|lane| lane.seat())
+            .chain(chat)
+            .collect()
+    }
+
+    /// The main server's commands, which the lanes are made from.
+    pub(super) fn server(&self, cx: &gpui::App) -> Option<crate::ServerCmds> {
+        self.library.as_ref()?.read(cx).server().ok()
+    }
+
+    pub(super) fn agent_config(&self, watch: Watch, cx: &gpui::App) -> crate::agent::Config {
+        let seats = self.seats(cx);
+        // Each model has its own window, not that of the chat's.
+        let set = |seat: &Seat| {
+            let id = split_spec(&seat.spec).0;
+            let saved = crate::modelconfig::load(self.cli_base.as_deref()?, id).ok()?;
+            Some((seat.spec.clone(), saved.get("max_num_tokens")?.as_u64()?))
+        };
+        let windows = seats.iter().filter_map(set).collect();
+        crate::agent::Config {
+            watch,
+            seats,
+            pool: self.pool.clone(),
+            windows,
+        }
+    }
+
+    pub(super) fn tool_context(&self) -> tools::Context {
         tools::Context {
-            agent,
+            agent: None,
             home: self.home.clone().unwrap_or_else(|| ".".into()),
             folder: self.folder().unwrap_or_else(|| ".".into()),
             enabled: self.enabled.clone(),
@@ -420,32 +469,28 @@ impl ChatView {
             return;
         }
         if call.name == crate::agent::TOOL {
-            self.helper.reset();
-            // The card follows the helper's steps while it works.
-            cx.spawn(async move |this, cx| {
-                let mut on = true;
-                while on {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(300))
-                        .await;
-                    on = this
-                        .update(cx, |view, cx| {
-                            cx.notify();
-                            view.running()
-                        })
-                        .unwrap_or(false);
-                }
-            })
-            .detach();
+            self.follow(cx);
         }
         let hub = self.hub.clone();
-        let context = self.tool_context(cx);
+        let mut context = self.tool_context();
+        if call.name == crate::agent::TOOL {
+            // A watch of its own: several agents work at the same time.
+            let watch = Watch::default();
+            self.helpers.insert(id.to_string(), Watched(watch.clone()));
+            context.agent = Some(self.agent_config(watch, cx));
+        }
         let id = id.to_string();
-        let task = cx.background_spawn(async move {
+        let agent = context.agent.is_some();
+        let work = move || {
             hub.call(&call.name, &context.enabled.mcp, &call.arguments)
                 .unwrap_or_else(|| context.run(&call))
                 .unwrap_or_else(|e| format!("Error: {e}"))
-        });
+        };
+        let task = if agent {
+            super::agents::apart(work, cx)
+        } else {
+            cx.background_spawn(async move { work() })
+        };
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| view.answer(&id, result, cx));
@@ -545,7 +590,7 @@ impl ChatView {
                     .gap_2()
                     .px_3()
                     .py_2()
-                    .rounded_xl()
+                    .rounded(PANEL)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.card)
@@ -579,78 +624,21 @@ impl ChatView {
                                 view.open_call(at, i, cx)
                             })),
                     )
-                    .when(c.running && c.call.name == crate::agent::TOOL, |this| {
-                        this.children(
-                            self.helper.last(6).into_iter().map(|step| {
-                                div().px_2().text_xs().text_color(theme.muted).child(step)
+                    .children(
+                        self.helpers
+                            .get(&c.call.id)
+                            .filter(|_| c.running)
+                            .map(|watch| {
+                                self.agent_at_work(&watch.0, &format!("{at}-{i}"), theme, cx)
                             }),
-                        )
-                        .children(self.helper.pending().map(|call| {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1p5()
-                                        .rounded_md()
-                                        .bg(theme.bg)
-                                        .font_family("Menlo")
-                                        .text_xs()
-                                        .child(asked(&call.name, &call.arguments)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(widgets::button(
-                                            format!("helper-deny-{at}-{i}"),
-                                            None,
-                                            "Deny",
-                                            Kind::Plain,
-                                            false,
-                                            theme,
-                                            cx.listener(|view, _: &gpui::ClickEvent, _w, cx| {
-                                                view.helper.answer(false);
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(widgets::button(
-                                            format!("helper-allow-{at}-{i}"),
-                                            None,
-                                            "Allow once",
-                                            Kind::Primary,
-                                            false,
-                                            theme,
-                                            cx.listener(|view, _: &gpui::ClickEvent, _w, cx| {
-                                                view.helper.answer(true);
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                        }))
-                        .child(div().flex().justify_end().child(widgets::button(
-                            format!("helper-stop-{at}-{i}"),
-                            None,
-                            "Stop",
-                            Kind::Plain,
-                            false,
-                            theme,
-                            cx.listener(|view, _: &gpui::ClickEvent, _w, cx| {
-                                view.helper.stop();
-                                cx.notify();
-                            }),
-                        )))
-                    })
+                    )
                     // Everything that would run is shown before it is allowed.
                     .when(asking, |this| {
                         this.child(
                             div()
                                 .px_2()
                                 .py_1p5()
-                                .rounded_md()
+                                .rounded(INNER)
                                 .bg(theme.bg)
                                 .font_family("Menlo")
                                 .text_xs()
@@ -738,7 +726,7 @@ impl ChatView {
             .gap_2()
             .px_2()
             .py_1()
-            .rounded_lg()
+            .rounded(INNER)
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
             .when(on, |this| this.bg(theme.accent_soft))
@@ -772,7 +760,7 @@ impl ChatView {
                 .gap_2()
                 .px_3()
                 .py_1()
-                .rounded_lg()
+                .rounded(INNER)
                 .bg(theme.danger_bg)
                 .text_xs()
                 .text_color(theme.danger)
@@ -858,8 +846,8 @@ impl ChatView {
             "tool-agents".into(),
             (
                 None,
-                "Helpers".into(),
-                "Hand big tasks to a helper with a window of its own".into(),
+                "Agents".into(),
+                "Hand big tasks to agents, side by side on free accelerators".into(),
             ),
             self.enabled.agents,
             theme,

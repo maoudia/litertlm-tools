@@ -5,10 +5,15 @@
 
 use lmkit_core::openai::{Extras, HistoryMsg, Role, ToolCall, chat_stream_with_history};
 
-use crate::tools::{self, Context};
+use crate::engine::Backend;
+use crate::lanes::{Pool, Seat};
+use crate::tools::{self, Context, Enabled};
 
 /// A call waiting for the user's yes or no, and where to send it.
 type Question = (ToolCall, std::sync::mpsc::Sender<bool>);
+
+/// An accelerator, and the speed last reached there in tokens a second.
+type Place = (Backend, Option<f64>);
 
 /// What a helper has done so far, and the way to stop it; shared with the
 /// card that shows it.
@@ -18,13 +23,47 @@ pub struct Watch {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A call waiting for the user's yes or no, and where to send it.
     asking: std::sync::Arc<std::sync::Mutex<Option<Question>>>,
+    /// The accelerator it works on, and how fast it last wrote there.
+    at: std::sync::Arc<std::sync::Mutex<Option<Place>>>,
+    /// What it may do, once that has changed since it started.
+    rules: std::sync::Arc<std::sync::Mutex<Option<Enabled>>>,
+}
+
+/// A watch whose agent stops when it is dropped: one that nobody can see or
+/// answer any more must not go on, nor keep its accelerator.
+#[derive(Debug, Default)]
+pub struct Watched(pub Watch);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 impl Watch {
-    /// A new run starts from nothing.
-    pub fn reset(&self) {
-        self.steps.lock().unwrap().clear();
-        self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    /// The accelerator it works on (none while it waits for a free one) and
+    /// its writing speed, in tokens a second.
+    pub fn at(&self) -> Option<Place> {
+        *self.at.lock().unwrap()
+    }
+
+    /// The tools or the approval level changed: that holds for this agent too.
+    pub fn follow_rules(&self, enabled: &Enabled) {
+        *self.rules.lock().unwrap() = Some(enabled.clone());
+    }
+
+    /// The rules in force, `first` being those it started with. No agent
+    /// starts another.
+    fn rules(&self, first: &Enabled) -> Enabled {
+        let changed = self.rules.lock().unwrap().clone();
+        Enabled {
+            agents: false,
+            ..changed.unwrap_or_else(|| first.clone())
+        }
+    }
+
+    pub(crate) fn sits(&self, backend: Backend, speed: Option<f64>) {
+        *self.at.lock().unwrap() = Some((backend, speed));
     }
 
     pub fn log(&self, step: String) {
@@ -88,12 +127,15 @@ impl Watch {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub watch: Watch,
-    pub host: String,
-    pub port: u16,
-    pub model: String,
-    /// The model's context window, in tokens.
-    pub window: u64,
+    /// The models it may work on, best first; it takes the first free one.
+    pub seats: Vec<Seat>,
+    pub pool: Pool,
+    /// The context window set for a spec, in tokens; else [`WINDOW`].
+    pub windows: std::collections::HashMap<String, u64>,
 }
+
+/// What every model holds.
+const WINDOW: u64 = 4096;
 
 pub const TOOL: &str = "run_agent";
 const ROUNDS: usize = 6;
@@ -102,17 +144,40 @@ const CHARS_PER_TOKEN: usize = 3;
 const SYSTEM: &str = "You help another assistant with one task. Use the tools when you need \
 them, then reply with the facts found and nothing else.";
 
+/// What the model writes, and when it began.
+#[derive(Default)]
+struct Written {
+    text: Vec<u8>,
+    began: Option<std::time::Instant>,
+}
+
+impl std::io::Write for Written {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        self.began.get_or_insert_with(std::time::Instant::now);
+        self.text.extend_from_slice(piece);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Run `task` to the end and give back its answer.
 pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, String> {
-    // No helper starts another, and a call that needs asking waits for the
-    // user's answer on the card.
-    let mut enabled = context.enabled.clone();
-    enabled.agents = false;
-    let inner = Context {
-        enabled,
-        ..context.clone()
-    };
-    let window = config.window as usize * CHARS_PER_TOKEN;
+    let mut inner = context.clone();
+    let claim = config
+        .pool
+        .claim(&config.seats, || config.watch.stopped())
+        .ok_or(if config.watch.stopped() {
+            "stopped by the user"
+        } else {
+            "no model to ask"
+        })?;
+    let seat = &claim.seat;
+    config.watch.sits(seat.backend, None);
+    let tokens = config.windows.get(&seat.spec).copied().unwrap_or(WINDOW);
+    let window = tokens as usize * CHARS_PER_TOKEN;
     let mut history = vec![message(Role::User, task)];
     let mut early = false;
     let mut round = 0;
@@ -125,11 +190,12 @@ pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, Str
             "round {} · {} / {} tokens",
             round + 1,
             used / CHARS_PER_TOKEN,
-            config.window
+            tokens
         ));
         early = early || used * 5 > window * 4;
         // The last round, or a full window, has no tools: it must answer.
         let last = early || round >= ROUNDS;
+        inner.enabled = config.watch.rules(&context.enabled);
         let extras = Extras {
             thinking: Some(false),
             tools: if last {
@@ -139,19 +205,26 @@ pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, Str
             },
             ..Extras::default()
         };
-        let mut text = Vec::new();
+        let mut written = Written::default();
         let reply = chat_stream_with_history(
-            &config.host,
-            config.port,
-            &config.model,
+            &seat.host,
+            seat.port,
+            &seat.spec,
             &history,
             "",
             Some(SYSTEM),
             None,
             &extras,
-            &mut text,
+            &mut written,
         )?;
-        let text = String::from_utf8_lossy(&text).trim().to_string();
+        if !reply.finished {
+            return Err(format!("the {} model was stopped", seat.backend.label()));
+        }
+        if let (Some(began), Some(usage)) = (written.began, reply.usage) {
+            let speed = usage.completion_tokens as f64 / began.elapsed().as_secs_f64();
+            config.watch.sits(seat.backend, Some(speed));
+        }
+        let text = String::from_utf8_lossy(&written.text).trim().to_string();
         if reply.calls.is_empty() || last {
             let note = if early {
                 "[stopped early: its window was full]\n"
@@ -165,6 +238,7 @@ pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, Str
             ..message(Role::Assistant, &text)
         });
         for call in &reply.calls {
+            inner.enabled = config.watch.rules(&context.enabled);
             let unasked = tools::runs_unasked(call, &inner.enabled, inner.plain_read(call));
             if !unasked {
                 config.watch.log(format!("asks to run {}", call.name));
@@ -208,7 +282,6 @@ fn cut(text: &str, chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::Enabled;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -256,13 +329,21 @@ mod tests {
         (port, seen)
     }
 
+    fn seat(backend: Backend, port: u16) -> Seat {
+        Seat {
+            backend,
+            host: "127.0.0.1".into(),
+            port,
+            spec: "m".into(),
+        }
+    }
+
     fn config(port: u16, window: u64) -> Config {
         Config {
             watch: Watch::default(),
-            host: "127.0.0.1".into(),
-            port,
-            model: "m".into(),
-            window,
+            seats: vec![seat(Backend::Gpu, port)],
+            pool: Pool::default(),
+            windows: [("m".to_string(), window)].into(),
         }
     }
 
@@ -358,6 +439,103 @@ mod tests {
     }
 
     #[test]
+    fn two_agents_work_at_the_same_time_each_on_its_own_accelerator() {
+        const COUNTED: &str = concat!(
+            r#"data: {"choices":[{"delta":{"content":"done"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":8,"total_tokens":11}}"#,
+            "\n\ndata: [DONE]\n\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path(), tools::Approval::Ask);
+        let (npu, npu_seen) = serve(vec![ASKS_FOR_A_FILE, COUNTED]);
+        let (cpu, cpu_seen) = serve(vec![ASKS_FOR_A_FILE, COUNTED]);
+        let first = Config {
+            seats: vec![seat(Backend::Npu, npu), seat(Backend::Cpu, cpu)],
+            ..config(npu, 8192)
+        };
+        let second = Config {
+            watch: Watch::default(),
+            ..first.clone()
+        };
+        assert_eq!(first.watch.at(), None);
+        std::thread::scope(|scope| {
+            let runs = [&first, &second].map(|c| scope.spawn(|| run(c, &context, "x")));
+            // Each waits for its own answer: both are under way at once.
+            for c in [&first, &second] {
+                while c.watch.pending().is_none() {}
+            }
+            let at = [&first, &second].map(|c| c.watch.at().unwrap().0);
+            assert_ne!(at[0], at[1]);
+            first.watch.answer(true);
+            assert!(second.watch.pending().is_some(), "not the other's answer");
+            second.watch.answer(false);
+            for run in runs {
+                assert_eq!(run.join().unwrap().unwrap(), "done");
+            }
+        });
+        assert!(first.watch.at().unwrap().1.unwrap() > 0.);
+        for seen in [npu_seen, cpu_seen] {
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+        assert!(!first.pool.busy(Backend::Npu) && !first.pool.busy(Backend::Cpu));
+    }
+
+    #[test]
+    fn a_model_stopped_half_way_is_not_taken_for_an_answer() {
+        const CUT: &str = concat!(
+            r#"data: {"choices":[{"delta":{"content":"The files are a.txt,"}}]}"#,
+            "\n\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path(), tools::Approval::Ask);
+        let config = config(serve(vec![CUT]).0, 8192);
+        let error = run(&config, &context, "x").unwrap_err();
+        assert_eq!(error, "the GPU model was stopped");
+        assert!(!config.pool.busy(Backend::Gpu));
+    }
+
+    #[test]
+    fn a_stricter_approval_level_holds_for_an_agent_already_at_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path(), tools::Approval::Full);
+        let config = config(serve(vec![ASKS_FOR_A_FILE, ANSWERS]).0, 8192);
+        config.watch.follow_rules(&Enabled {
+            approval: tools::Approval::Ask,
+            ..context.enabled.clone()
+        });
+        let user = answering(&config.watch, false);
+        run(&config, &context, "read it").unwrap();
+        user.join().unwrap();
+        assert!(
+            config
+                .watch
+                .last(9)
+                .contains(&"read_file was refused".into())
+        );
+    }
+
+    #[test]
+    fn an_agent_nobody_watches_any_more_stops() {
+        let watched = Watched::default();
+        let watch = watched.0.clone();
+        assert!(!watch.stopped());
+        drop(watched);
+        assert!(watch.stopped());
+    }
+
+    #[test]
+    fn without_a_seat_there_is_no_one_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            seats: Vec::new(),
+            ..config(1, 8192)
+        };
+        let context = context(dir.path(), tools::Approval::Ask);
+        assert_eq!(run(&config, &context, "x").unwrap_err(), "no model to ask");
+    }
+
+    #[test]
     fn a_question_waits_for_a_slow_answer() {
         let watch = Watch::default();
         let waiting = watch.clone();
@@ -396,6 +574,23 @@ mod tests {
         assert!(!asked.join().unwrap());
         // Nobody asked: an answer goes nowhere.
         watch.answer(true);
+    }
+
+    #[test]
+    fn a_stop_between_two_rounds_ends_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, seen) = serve(vec![ASKS_FOR_A_FILE, ANSWERS]);
+        let context = context(dir.path(), tools::Approval::Ask);
+        let config = config(port, 8192);
+        let watch = config.watch.clone();
+        let user = std::thread::spawn(move || {
+            while watch.pending().is_none() {}
+            watch.stop();
+        });
+        let error = run(&config, &context, "read it").unwrap_err();
+        user.join().unwrap();
+        assert_eq!(error, "stopped by the user");
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing more is asked");
     }
 
     #[test]
@@ -440,8 +635,6 @@ mod tests {
             run(&config, &context, "x").unwrap_err(),
             "stopped by the user"
         );
-        config.watch.reset();
-        assert!(config.watch.last(10).is_empty());
     }
 
     #[test]

@@ -271,7 +271,7 @@ impl ServerView {
         cx.notify();
         let task = cx.background_spawn(async move {
             if running {
-                cmds.stop().map(|_| ())
+                crate::lanes::stop_all(&cmds)
             } else {
                 cmds.start(Some(lmkit_core::supervisor::READY_TIMEOUT))
                     .map(|_| ())
@@ -351,12 +351,12 @@ fn source_label(source: &BinarySource) -> &'static str {
     }
 }
 
-/// A big centred number with a caption.
+/// A big number under its caption.
 fn metric(title: &'static str, value: String, theme: &Theme) -> gpui::Div {
-    widgets::card(theme)
-        .flex_1()
-        .min_w(px(180.))
-        .items_center()
+    div()
+        .flex()
+        .flex_col()
+        .w(px(180.))
         .gap_1()
         .child(
             div()
@@ -784,8 +784,9 @@ impl ServerView {
         );
 
         let per_model = per_model(&shown).into_iter().map(|(model, s)| {
-            widgets::card(theme)
-                .flex_row()
+            div()
+                .flex()
+                .gap_3()
                 .items_center()
                 .child(
                     div()
@@ -813,8 +814,10 @@ impl ServerView {
                     theme,
                 ))
         });
+        let per_model =
+            (!shown.is_empty()).then(|| widgets::list(per_model, theme).into_any_element());
 
-        vec![
+        let mut page = vec![
             div()
                 .flex()
                 .items_center()
@@ -826,10 +829,10 @@ impl ServerView {
                 .child(range)
                 .child(clear)
                 .into_any_element(),
-            div()
-                .flex()
+            widgets::card(theme)
+                .flex_row()
                 .flex_wrap()
-                .gap_3()
+                .gap_y_5()
                 .child(metric("CHATS", stats::compact(summary.requests), theme))
                 .child(metric(
                     "PROMPT TOKENS",
@@ -846,11 +849,6 @@ impl ServerView {
                     stats::compact(summary.cached_tokens),
                     theme,
                 ))
-                .into_any_element(),
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_3()
                 .child(metric(
                     "TIME TO FIRST TOKEN",
                     summary
@@ -866,12 +864,9 @@ impl ServerView {
                 .into_any_element(),
             widgets::section("ACTIVE NOW", "", theme).into_any_element(),
             active_card(theme, cx).into_any_element(),
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(per_model)
-                .into_any_element(),
+        ];
+        page.extend(per_model);
+        page.extend([
             widgets::section(
                 "REQUESTS",
                 format!(
@@ -884,7 +879,8 @@ impl ServerView {
             heatmap(&self.activity, theme).into_any_element(),
             widgets::section("SYSTEM", std::env::consts::ARCH, theme).into_any_element(),
             self.system_card(theme).into_any_element(),
-        ]
+        ]);
+        page
     }
 
     fn server_page(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
@@ -941,15 +937,7 @@ impl gpui::Render for ServerView {
             .overflow_y_scroll()
             .text_color(theme.fg)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w_full()
-                    .max_w(px(900.))
-                    .mx_auto()
-                    .p_6()
-                    .pt(px(36.))
+                widgets::page()
                     .child(widgets::page_title(title))
                     .when_some(self.error.as_deref(), |this, e| {
                         this.child(widgets::error_banner(e, &theme))

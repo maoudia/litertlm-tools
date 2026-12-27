@@ -10,7 +10,7 @@ use gpui::{
 use crate::ui::menubar::{self, Action, Monitor};
 use crate::ui::models::ModelsView;
 use crate::ui::system::{gigabytes, npu_state};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, PANEL, Theme};
 use crate::ui::widgets;
 use crate::ui::{Env, Tab};
 
@@ -43,7 +43,7 @@ fn group(theme: &Theme) -> gpui::Div {
         .flex_none()
         .gap_2()
         .p_2p5()
-        .rounded_xl()
+        .rounded(INNER)
         .bg(theme.track)
 }
 
@@ -58,9 +58,9 @@ fn chip(id: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<gpui::Div>
         .items_center()
         .justify_center()
         .gap_1p5()
-        .px_2()
+        .px_2p5()
         .py_1p5()
-        .rounded_lg()
+        .rounded_full()
         .bg(theme.card)
         .border_1()
         .border_color(theme.border)
@@ -245,6 +245,7 @@ impl Panel {
             .into_iter()
             .map(|(id, name, details)| {
                 chip(format!("pick-{id}"), theme)
+                    .rounded(INNER)
                     .flex_col()
                     .items_start()
                     .gap_0()
@@ -423,6 +424,7 @@ impl gpui::Render for Panel {
             .or_else(|| self.models.read(cx).error.clone());
         let tile = |id: &'static str, icon: &'static str, label: &'static str, fg: Hsla| {
             chip(id, &theme)
+                .rounded(INNER)
                 .flex_1()
                 .flex_col()
                 .gap_1()
@@ -460,6 +462,7 @@ impl gpui::Render for Panel {
             .gap_2()
             .p_3()
             .size_full()
+            .rounded(PANEL)
             .bg(theme.card)
             .border_1()
             .border_color(theme.field_border)
@@ -560,6 +563,8 @@ fn panel_window(at: Point<Pixels>) -> WindowOptions {
         titlebar: None,
         kind: WindowKind::PopUp,
         is_movable: false,
+        // The panel draws its own round corners.
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
         ..Default::default()
     }
 }

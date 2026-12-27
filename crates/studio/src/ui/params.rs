@@ -8,7 +8,7 @@ use crate::engine;
 use crate::modelconfig::{self, Field, NUMBERS, WORDS};
 use crate::ui::models::ModelsView;
 use crate::ui::text_input::TextInput;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, Theme};
 use crate::ui::widgets::{self, Kind};
 
 pub struct ParamsView {
@@ -208,7 +208,7 @@ impl gpui::Render for ParamsView {
                 .max_w(px(520.))
                 .px_3()
                 .py_2()
-                .rounded_lg()
+                .rounded(INNER)
                 .border_1()
                 .border_color(theme.field_border)
                 .bg(theme.field)
@@ -235,7 +235,7 @@ impl gpui::Render for ParamsView {
                 .max_h(px(280.))
                 .overflow_y_scroll()
                 .p_1()
-                .rounded_lg()
+                .rounded(INNER)
                 .border_1()
                 .border_color(theme.field_border)
                 .bg(theme.field)
@@ -254,7 +254,7 @@ impl gpui::Render for ParamsView {
                         .gap_3()
                         .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
                         .when(active, |this| this.bg(theme.accent_soft))

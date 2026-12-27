@@ -173,8 +173,11 @@ impl Monitor {
         cx.notify();
         let cmds = self.cmds.clone();
         let task = cx.background_spawn(async move {
-            if stop {
-                cmds.stop()?;
+            match (stop, start) {
+                // Stopped means nothing is left in memory, lanes included.
+                (true, false) => crate::lanes::stop_all(&cmds)?,
+                (true, true) => _ = cmds.stop()?,
+                _ => {}
             }
             if start {
                 cmds.start(Some(supervisor::READY_TIMEOUT))?;
@@ -212,7 +215,7 @@ impl Monitor {
         crate::ui::set_active_model(None, &self.cmds.state_dir, cx);
         cx.notify();
         let cmds = self.cmds.clone();
-        let task = cx.background_spawn(async move { cmds.stop() });
+        let task = cx.background_spawn(async move { crate::lanes::stop_all(&cmds) });
         cx.spawn(async move |this, cx| {
             let done = task.await;
             let _ = this.update(cx, |monitor, cx| {

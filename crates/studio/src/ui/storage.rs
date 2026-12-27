@@ -128,7 +128,6 @@ impl StorageView {
             .flex_wrap()
             .items_center()
             .gap_3()
-            .py_1()
             .child(
                 div()
                     .flex_1()
@@ -248,15 +247,15 @@ impl gpui::Render for StorageView {
             .flex_none()
             .gap_3()
             .child(folder)
-            .child(
-                widgets::card(&theme)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("On disk: {}", size(total))),
-                    )
-                    .children(rows),
-            )
+            .child(widgets::list(
+                std::iter::once(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("On disk: {}", size(total))),
+                )
+                .chain(rows),
+                &theme,
+            ))
             .children(
                 self.notice
                     .clone()

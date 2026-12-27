@@ -96,6 +96,8 @@ pub struct Reply {
     pub calls: Vec<ToolCall>,
     /// What the model reasoned before it answered, when the server sends it.
     pub thought: String,
+    /// Whether the server said it was done. One that is killed just stops.
+    pub finished: bool,
 }
 
 /// Plain text, or the parts array multimodal messages need.
@@ -390,7 +392,11 @@ fn sse_loop(reader: &mut dyn BufRead, out: &mut dyn Write) -> Result<Reply, Stri
             continue;
         };
         if payload.trim() == "[DONE]" {
+            reply.finished = true;
             break;
+        }
+        if let Some(reason) = stream_error(payload) {
+            return Err(reason);
         }
         reply.usage = usage(payload).or(reply.usage);
         add_calls(payload, &mut reply.calls);
@@ -403,6 +409,14 @@ fn sse_loop(reader: &mut dyn BufRead, out: &mut dyn Write) -> Result<Reply, Stri
         }
     }
     Ok(reply)
+}
+
+/// Why the server gave up in the middle of a stream.
+fn stream_error(payload: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(payload).ok()?;
+    let error = value.get("error").filter(|e| !e.is_null())?;
+    let message = error.get("message").unwrap_or(error);
+    Some(message.as_str().map_or(message.to_string(), String::from))
 }
 
 /// Collect the tool calls of one delta; a later piece of a call with the same
@@ -639,6 +653,18 @@ mod tests {
         let messages = build_messages(None, "Hi");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "user");
+    }
+
+    #[test]
+    fn a_stream_that_is_cut_or_fails_is_not_taken_for_an_answer() {
+        let read = |text: &str| sse_loop(&mut text.as_bytes(), &mut Vec::new());
+        let piece = "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n";
+        assert!(!read(piece).unwrap().finished);
+        assert!(read(&format!("{piece}data: [DONE]\n")).unwrap().finished);
+        let error = |json: &str| read(&format!("{piece}data: {json}\n")).unwrap_err();
+        assert_eq!(error(r#"{"error":{"message":"too long"}}"#), "too long");
+        assert_eq!(error(r#"{"error":"boom"}"#), "boom");
+        assert_eq!(error(r#"{"error":{"code":5}}"#), r#"{"code":5}"#);
     }
 
     #[test]

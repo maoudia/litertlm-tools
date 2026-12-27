@@ -10,7 +10,7 @@ use gpui::{ClipboardItem, Context, Entity, ScrollHandle, Window, div, prelude::*
 use crate::ServerCmds;
 use crate::logfilter::{Entry, Level, parse};
 use crate::ui::text_input::TextInput;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, PANEL, Theme};
 use crate::ui::widgets::{self, Kind};
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -193,7 +193,7 @@ impl LogView {
             .flex_none()
             .w_full()
             .gap_3()
-            .px_3()
+            .px_4()
             .py_1p5()
             .border_b_1()
             .border_color(theme.border)
@@ -219,7 +219,12 @@ impl LogView {
                 div()
                     .w(px(68.))
                     .flex_none()
-                    .child(widgets::badge(e.level.label(), fg, bg)),
+                    // On a tinted row the badge keeps the plain ground, to stay readable.
+                    .child(widgets::badge(
+                        e.level.label(),
+                        fg,
+                        if trouble(e.level) { theme.card } else { bg },
+                    )),
             )
             .child(
                 div()
@@ -233,8 +238,8 @@ impl LogView {
                             .flex_col()
                             .gap_2()
                             .mt_2()
-                            .p_2()
-                            .rounded_md()
+                            .p_3()
+                            .rounded(INNER)
                             .bg(theme.bg)
                             .font_family("Menlo")
                             .text_color(theme.muted)
@@ -299,7 +304,7 @@ fn chip(
         .debug_selector(move || selector.clone())
         .px_2()
         .py_1()
-        .rounded_md()
+        .rounded_full()
         .text_xs()
         .cursor_pointer()
         .text_color(tint.unwrap_or(if active { theme.fg } else { theme.muted }))
@@ -376,9 +381,15 @@ impl gpui::Render for LogView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().child(self.needle_input.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .child(self.needle_input.clone()),
+                    )
                     .child(widgets::button(
                         "logs-order",
                         None,
@@ -463,7 +474,7 @@ impl gpui::Render for LogView {
                     .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .rounded_xl()
+                    .rounded(PANEL)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.card)

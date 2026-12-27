@@ -1,6 +1,6 @@
 //! Downloads page: LiteRT models from Hugging Face, small ones first.
 
-use gpui::{Context, Entity, FontWeight, Window, div, prelude::*, px};
+use gpui::{Context, Entity, FontWeight, Window, div, prelude::*};
 
 use crate::catalog::{self, CatalogFile, Npu, Sort};
 use crate::engine;
@@ -227,12 +227,11 @@ impl DiscoverView {
             let id = row.id.clone();
             // The same size as a published file is that file: its card applies.
             let repo = self.published_in(&row.id);
-            widgets::card(theme)
-                .flex_none()
-                .flex_row()
+            div()
+                .flex()
+                .gap_3()
                 .items_center()
                 .debug_selector(move || format!("installed-{id}"))
-                .child(widgets::icon("cube", 18., theme.accent))
                 .child({
                     let id = row.id.clone();
                     div()
@@ -264,13 +263,13 @@ impl DiscoverView {
                 .flex()
                 .flex_col()
                 .flex_none()
-                .gap_2()
+                .gap_3()
                 .child(widgets::section(
                     "ON THIS COMPUTER",
                     format!("{}", library.rows.len()),
                     theme,
                 ))
-                .children(rows),
+                .child(widgets::list(rows, theme)),
         )
     }
 
@@ -444,13 +443,7 @@ impl DiscoverView {
         .detach();
     }
 
-    fn row(
-        &self,
-        i: usize,
-        file: CatalogFile,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn row(&self, i: usize, file: CatalogFile, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let key = format!("{}/{}", file.repo, file.file);
         // Someone else's repo says whose it is.
         let name = file
@@ -478,9 +471,9 @@ impl DiscoverView {
         ];
         let page = catalog::page_url(&file.repo);
         let repo = file.repo.clone();
-        widgets::card(theme)
-            .flex_none()
-            .flex_row()
+        div()
+            .flex()
+            .gap_3()
             .items_center()
             .child(widgets::icon(
                 npu.map_or("cube", Npu::icon),
@@ -565,10 +558,8 @@ impl gpui::Render for DiscoverView {
                 .id("readme-view")
                 .size_full()
                 .overflow_y_scroll()
-                .p_6()
-                .pt(px(36.))
                 .text_color(theme.fg)
-                .child(page)
+                .child(widgets::page().child(page))
                 .into_any_element();
         }
         let needle = self.search.read(cx).content().to_string();
@@ -609,7 +600,7 @@ impl gpui::Render for DiscoverView {
             widgets::segmented(&theme).children(SIZES.iter().enumerate().map(|(i, (label, _))| {
                 widgets::segment(
                     *label,
-                    "cube",
+                    "",
                     *label,
                     self.size == i,
                     &theme,
@@ -659,7 +650,7 @@ impl gpui::Render for DiscoverView {
         let sorts = widgets::segmented(&theme).children(Sort::ALL.map(|sort| {
             widgets::segment(
                 sort.label(),
-                "sliders",
+                "",
                 sort.label(),
                 self.sort == sort,
                 &theme,
@@ -672,54 +663,52 @@ impl gpui::Render for DiscoverView {
         let installed = self.installed(&theme, cx);
         div()
             .id("discover-view")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_6()
-            .pt(px(36.))
             .size_full()
             .overflow_y_scroll()
             .text_color(theme.fg)
-            .child(widgets::page_title("Downloads"))
-            .child(div().flex_none().child(self.search.clone()))
-            .child(div().flex().flex_wrap().gap_2().child(sizes).child(kinds))
-            .child(div().flex().flex_wrap().gap_2().child(vendors).child(sorts))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted)
-                    .child(vendor_note(self.vendor)),
+                widgets::page()
+                    .child(widgets::page_title("Downloads"))
+                    .child(div().flex_none().child(self.search.clone()))
+                    .child(div().flex().flex_wrap().gap_2().child(sizes).child(kinds))
+                    .child(div().flex().flex_wrap().gap_2().child(vendors).child(sorts))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .child(vendor_note(self.vendor)),
+                    )
+                    .when_some(self.error.as_deref(), |this, e| {
+                        this.child(widgets::error_banner(e, &theme))
+                    })
+                    .children(
+                        self.notice
+                            .clone()
+                            .map(|n| div().text_sm().text_color(theme.ok).child(n)),
+                    )
+                    .children(installed)
+                    .children(named.as_ref().filter(|(_, listed)| !listed).map(|(id, _)| {
+                        div().flex().child(widgets::button(
+                            "look-up",
+                            Some("download"),
+                            format!("Look up {id} on Hugging Face"),
+                            Kind::Plain,
+                            false,
+                            &theme,
+                            cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.look_up(cx)),
+                        ))
+                    }))
+                    .child(widgets::section(
+                        if matches!(named, Some((_, true))) {
+                            "HUGGING FACE"
+                        } else {
+                            "LITERT COMMUNITY"
+                        },
+                        count,
+                        &theme,
+                    ))
+                    .children((!rows.is_empty()).then(|| widgets::list(rows, &theme))),
             )
-            .when_some(self.error.as_deref(), |this, e| {
-                this.child(widgets::error_banner(e, &theme))
-            })
-            .children(
-                self.notice
-                    .clone()
-                    .map(|n| div().text_sm().text_color(theme.ok).child(n)),
-            )
-            .children(installed)
-            .children(named.as_ref().filter(|(_, listed)| !listed).map(|(id, _)| {
-                div().flex().child(widgets::button(
-                    "look-up",
-                    Some("download"),
-                    format!("Look up {id} on Hugging Face"),
-                    Kind::Plain,
-                    false,
-                    &theme,
-                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.look_up(cx)),
-                ))
-            }))
-            .child(widgets::section(
-                if matches!(named, Some((_, true))) {
-                    "HUGGING FACE"
-                } else {
-                    "LITERT COMMUNITY"
-                },
-                count,
-                &theme,
-            ))
-            .children(rows)
             .into_any_element()
     }
 }
