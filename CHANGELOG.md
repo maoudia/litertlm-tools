@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0](https://github.com/maoudia/litertlm-tools/compare/v0.7.0...v0.8.0) (2026-12-27)
+
+
+### Features
+
+* **studio:** live HTML pages and highlighted code in chat ([#38](https://github.com/maoudia/litertlm-tools/issues/38)) ([3d4b0b7](https://github.com/maoudia/litertlm-tools/commit/3d4b0b7a58dfd502edbd4c9efa0e8e3a7d89ae66))
+
+
+### Bug Fixes
+
+* **core:** give a failing server a second to exit before start reports success ([#36](https://github.com/maoudia/litertlm-tools/issues/36)) ([e72d9be](https://github.com/maoudia/litertlm-tools/commit/e72d9be8cfc7db6ab9f318289d06c4a236c67fb0))
+
 ## [0.7.0](https://github.com/maoudia/litertlm-tools/compare/v0.6.0...v0.7.0) (2026-12-25)
 
 
