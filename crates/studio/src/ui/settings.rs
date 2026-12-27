@@ -194,14 +194,10 @@ impl gpui::Render for SettingsView {
         let theme = Theme::new(cx);
         div()
             .id("settings-view")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_6()
-            .pt(gpui::px(36.))
             .size_full()
             .overflow_y_scroll()
             .text_color(theme.fg)
+            .child(widgets::page()
             .child(widgets::page_title("Settings"))
             .child(div().flex().child(widgets::segmented(&theme).children(
                 [
@@ -230,50 +226,28 @@ impl gpui::Render for SettingsView {
                 (Part::Servers, Some(mcp), _) => this.child(mcp),
                 (Part::Storage, _, Some(storage)) => this.child(storage),
                 _ => this
-            .when(self.load_error.is_some(), |this| {
+            .when_some(self.load_error.as_deref(), |this, e| {
                 this.child(
-                    div()
+                    widgets::error_banner(e, &theme)
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.danger)
-                        .bg(theme.danger_bg)
-                        .text_color(theme.danger)
-                        .child(self.load_error.clone().unwrap_or_default())
                         .child(
                             "Fix config.toml in the app's state directory, then retry. Saving stays disabled until the load succeeds, so a broken file is never overwritten.",
                         )
-                        .child(
-                            div()
-                                .id("settings-retry")
-                                .debug_selector(|| "settings-retry".into())
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme.danger)
-                                .cursor_pointer()
-                                .child("Retry")
-                                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
-                                    this.load(cx)
-                                })),
-                        ),
+                        .child(div().flex().child(widgets::button(
+                            "settings-retry",
+                            None,
+                            "Retry",
+                            Kind::Plain,
+                            false,
+                            &theme,
+                            cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.load(cx)),
+                        ))),
                 )
             })
-            .when(self.error.is_some(), |this| {
-                this.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.danger)
-                        .bg(theme.danger_bg)
-                        .text_color(theme.danger)
-                        .child(self.error.clone().unwrap_or_default()),
-                )
+            .when_some(self.error.as_deref(), |this, e| {
+                this.child(widgets::error_banner(e, &theme))
             })
             .map(|this| {
                 if !self.loaded {
@@ -372,7 +346,7 @@ impl gpui::Render for SettingsView {
                             }),
                     )
             }),
-            })
+            }))
     }
 }
 

@@ -167,20 +167,11 @@ fn the_reasoning_of_a_reply_arrives_before_its_end() {
         .unwrap();
     let events = wait_for_turn_end(&probe, turn);
     server.shutdown();
-    assert_eq!(
-        events,
-        vec![
-            ChatEvent::Token {
-                turn,
-                text: "ok".into()
-            },
-            ChatEvent::Thought {
-                turn,
-                text: "hm".into()
-            },
-            ChatEvent::Done { turn },
-        ]
-    );
+    // It is told as it comes, next to the tokens, and never after the end.
+    let text = "hm".to_string();
+    assert!(events.contains(&ChatEvent::Thought { turn, text }));
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2], ChatEvent::Done { turn });
 }
 
 #[test]

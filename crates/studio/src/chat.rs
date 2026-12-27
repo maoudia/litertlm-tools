@@ -310,6 +310,17 @@ impl ChatBridge {
                 cancel: Arc::clone(&cancel),
                 first_token: None,
             };
+            // The reasoning so far, told as it grows.
+            let (thoughts, pieces) = mpsc::channel::<String>();
+            let thought_tx = producer_tx.clone();
+            let teller = std::thread::spawn(move || {
+                let mut text = String::new();
+                for piece in pieces {
+                    text.push_str(&piece);
+                    let text = text.clone();
+                    let _ = thought_tx.send(ChatEvent::Thought { turn, text });
+                }
+            });
             let started = Instant::now();
             // catch_unwind: a panic must become an Error event, not a
             // silent channel close (which the consumer reads as Done).
@@ -327,6 +338,7 @@ impl ChatBridge {
                         thinking: target.thinking,
                         sampling: target.sampling.clone(),
                         tools: target.tools.clone(),
+                        thoughts: Some(thoughts),
                     },
                     &mut writer,
                 )
@@ -334,12 +346,9 @@ impl ChatBridge {
             let ms = |until: Instant| until.duration_since(started).as_millis() as u64;
             let end = Instant::now();
             let timing = (ms(writer.first_token.unwrap_or(end)), ms(end));
-            if let Ok(Ok(reply)) = &result
-                && !reply.thought.is_empty()
-            {
-                let text = reply.thought.clone();
-                let _ = producer_tx.send(ChatEvent::Thought { turn, text });
-            }
+            // It ends with the stream. The calls and the counts close the
+            // message, so nothing of the reasoning may come after them.
+            let _ = teller.join();
             // The calls go first, so the counts land on the same message.
             if let Ok(Ok(reply)) = &result
                 && !reply.calls.is_empty()

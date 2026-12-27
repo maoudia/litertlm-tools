@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use super::brands::BRANDS;
-use super::theme::Theme;
+use super::theme::{INNER, PANEL, Theme};
 
 /// 24×24 stroke icons drawn for this app.
 const ICONS: &[(&str, &str)] = &[
@@ -171,6 +171,12 @@ const ICONS: &[(&str, &str)] = &[
         "fork",
         r#"<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v1a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-1M12 12.5v3"/>"#,
     ),
+    (
+        "search",
+        r#"<circle cx="11" cy="11" r="7"/><path d="M16 16l5 5"/>"#,
+    ),
+    ("check", r#"<path d="M5 13l5 5L20 7"/>"#),
+    ("ring", r#"<path d="M12 3a9 9 0 1 0 9 9"/>"#),
     ("send", r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#),
 ];
 
@@ -269,7 +275,7 @@ pub fn accelerators(id: &str, runs: &[crate::engine::Backend], theme: &Theme) ->
                 .items_center()
                 .px_2()
                 .py_0p5()
-                .rounded_md()
+                .rounded_full()
                 .bg(theme.accent_soft)
                 .text_xs()
                 .text_color(theme.accent)
@@ -285,9 +291,9 @@ impl gpui::Render for Tip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = Theme::new(cx);
         div()
-            .px_2()
+            .px_3()
             .py_1()
-            .rounded_md()
+            .rounded(INNER)
             .border_1()
             .border_color(theme.border)
             .bg(theme.card)
@@ -313,7 +319,7 @@ pub fn icon_button(
         .id(id)
         .debug_selector(move || selector.to_string())
         .p_1()
-        .rounded_md()
+        .rounded_full()
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
@@ -327,6 +333,42 @@ pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
         .size(px(size))
         .flex_none()
         .text_color(color)
+}
+
+/// The name of an accelerator, always beside its icon.
+pub fn accelerator(backend: crate::engine::Backend, size: f32, ink: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .text_color(ink)
+        .child(icon(backend.id(), size, ink))
+        .child(backend.label())
+}
+
+/// Turns for as long as something is under way.
+pub fn spinner(id: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
+    use gpui::{Animation, AnimationExt, Transformation, percentage};
+    icon("ring", 13., theme.accent).with_animation(
+        gpui::ElementId::Name(id.into()),
+        Animation::new(std::time::Duration::from_secs(1)).repeat(),
+        |this, delta| this.with_transformation(Transformation::rotate(percentage(delta))),
+    )
+}
+
+/// One line of what a model does or did.
+pub fn activity(icon_name: &'static str, text: String, strong: bool, theme: &Theme) -> Div {
+    let ink = if strong { theme.fg } else { theme.muted };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .text_color(ink)
+        .when(strong, |this| this.font_weight(FontWeight::MEDIUM))
+        .child(icon(icon_name, 15., ink))
+        .child(div().flex_1().min_w_0().truncate().child(text))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,10 +420,6 @@ pub fn chip(
     .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
 }
 
-fn lifted(kind: Kind) -> bool {
-    kind == Kind::Plain
-}
-
 type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// `button` without the generics, so there is one copy of it.
@@ -409,14 +447,18 @@ fn build_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .gap_2()
-        .px_3()
+        .gap_1p5()
+        .px_3p5()
         .py_1()
-        .rounded_lg()
+        .rounded_full()
         .bg(bg)
-        // A plain button is white on white cards: a hairline and a shadow lift it.
-        .when(lifted(kind), |this| {
-            this.border_1().border_color(theme.border).shadow_sm()
+        // A plain button is white on white cards: a hairline outlines it. The
+        // others keep the same room, so a row of buttons has one height.
+        .border_1()
+        .border_color(if kind == Kind::Plain {
+            theme.field_border
+        } else {
+            gpui::transparent_black()
         })
         .text_color(fg)
         .text_sm()
@@ -454,7 +496,7 @@ pub fn segment(
         .gap_1()
         .px_2()
         .py_1()
-        .rounded_md()
+        .rounded_full()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -480,7 +522,7 @@ pub fn segmented(theme: &Theme) -> Div {
         .flex_none()
         .gap_0p5()
         .p_0p5()
-        .rounded_lg()
+        .rounded_full()
         .bg(theme.track)
 }
 
@@ -511,7 +553,7 @@ pub fn switch(id: impl Into<SharedString>, on: bool, theme: &Theme) -> gpui::Sta
             div()
                 .size(gpui::px(16.))
                 .rounded_full()
-                .bg(gpui::white())
+                .bg(if on { theme.on_accent } else { gpui::white() })
                 .shadow_sm(),
         )
 }
@@ -522,10 +564,35 @@ pub fn card(theme: &Theme) -> Div {
         .flex_col()
         .p_4()
         .gap_3()
-        .rounded_xl()
+        .rounded(PANEL)
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
+}
+
+/// The scrolled content of a page, at a width that stays readable when the
+/// window fills the screen.
+pub fn page() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .w_full()
+        .max_w(px(900.))
+        .mx_auto()
+        .p_6()
+        .pt(px(36.))
+}
+
+/// One card for a list, its rows apart by a hairline: not a card each.
+pub fn list(rows: impl IntoIterator<Item = Div>, theme: &Theme) -> Div {
+    card(theme)
+        .flex_none()
+        .children(rows.into_iter().enumerate().map(|(i, row)| {
+            row.when(i > 0, |row| {
+                row.pt_3().border_t_1().border_color(theme.border)
+            })
+        }))
 }
 
 pub fn badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
@@ -546,6 +613,7 @@ pub fn section(title: &'static str, detail: impl Into<SharedString>, theme: &The
     div()
         .flex()
         .gap_2()
+        .pt_2()
         .items_baseline()
         .text_color(theme.muted)
         .child(
@@ -563,8 +631,9 @@ pub fn page_title(title: &'static str) -> Div {
 
 pub fn error_banner(message: &str, theme: &Theme) -> Div {
     div()
-        .p_3()
-        .rounded_lg()
+        .px_4()
+        .py_3()
+        .rounded(INNER)
         .bg(theme.danger_bg)
         .text_sm()
         .text_color(theme.danger)
@@ -669,10 +738,5 @@ mod tests {
             assert!(String::from_utf8_lossy(&mark).contains(r#"fill="black""#));
         }
         assert_eq!(Assets.list("").unwrap().len(), ICONS.len() + BRANDS.len());
-    }
-
-    #[test]
-    fn only_a_plain_button_is_lifted() {
-        assert!(lifted(Kind::Plain) && !lifted(Kind::Tinted));
     }
 }

@@ -265,7 +265,7 @@ impl ModelsView {
         );
     }
 
-    fn server(&self) -> Result<ServerCmds, String> {
+    pub fn server(&self) -> Result<ServerCmds, String> {
         let c = self.cmds.clone()?;
         Ok(ServerCmds {
             state_dir: c.state_dir,
@@ -493,14 +493,16 @@ impl ModelsView {
         }));
         let (load_id, more_id) = (id.clone(), id.clone());
         let open = self.expanded.as_deref() == Some(id.as_str());
-        widgets::card(theme)
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_3()
                     .items_center()
-                    .child(widgets::icon("cube", 24., theme.accent))
                     .child(
                         div()
                             .flex_1()
@@ -522,7 +524,7 @@ impl ModelsView {
                         format!("load-{id}"),
                         Some("play"),
                         load,
-                        Kind::Primary,
+                        Kind::Tinted,
                         self.loading.is_some(),
                         theme,
                         cx.listener(move |this, _: &gpui::ClickEvent, _w, cx| {
@@ -599,87 +601,89 @@ impl gpui::Render for ModelsView {
         let count = format!("{} installed", self.rows.len());
         div()
             .id("models-view")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_6()
-            .pt(px(36.))
             .size_full()
             .overflow_y_scroll()
             .text_color(theme.fg)
             .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(widgets::page_title("Models"))
-                    .child(widgets::button(
-                        "models-refresh",
-                        Some("refresh"),
-                        "Refresh",
-                        Kind::Plain,
-                        self.busy_list,
-                        &theme,
-                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.refresh(cx)),
-                    )),
-            )
-            .when_some(self.error.as_deref(), |this, e| {
-                this.child(widgets::error_banner(e, &theme))
-            })
-            .child(widgets::section("ACTIVE MODEL", "", &theme))
-            .child(self.active_card(&theme, cx))
-            .child(widgets::section("LIBRARY", count, &theme))
-            .children(rows)
-            .child(widgets::section(
-                "ADD A MODEL",
-                "from a file or Hugging Face",
-                &theme,
-            ))
-            .child(
-                widgets::card(&theme)
-                    .flex_none()
+                widgets::page()
                     .child(
                         div()
                             .flex()
-                            .gap_2()
-                            .items_end()
-                            .child(field(
-                                "Path or file name (required)",
-                                &theme,
-                                self.import_source.clone(),
-                            ))
+                            .justify_between()
+                            .items_center()
+                            .child(widgets::page_title("Models"))
                             .child(widgets::button(
-                                "models-browse",
-                                Some("folder"),
-                                "Browse",
+                                "models-refresh",
+                                Some("refresh"),
+                                "Refresh",
                                 Kind::Plain,
-                                false,
+                                self.busy_list,
                                 &theme,
-                                cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.browse(cx)),
+                                cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.refresh(cx)),
                             )),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(field("Registry id", &theme, self.import_id.clone()))
-                            .child(field("HF repo", &theme, self.import_hf_repo.clone()))
-                            .child(field("HF token", &theme, self.import_hf_token.clone())),
-                    )
-                    .child(div().flex().justify_end().child(widgets::button(
-                        "models-import",
-                        Some("download"),
-                        if self.busy_import {
-                            "Importing…"
-                        } else {
-                            "Import"
-                        },
-                        Kind::Primary,
-                        self.busy_import || import_disabled,
+                    .when_some(self.error.as_deref(), |this, e| {
+                        this.child(widgets::error_banner(e, &theme))
+                    })
+                    .child(widgets::section("ACTIVE MODEL", "", &theme))
+                    .child(self.active_card(&theme, cx))
+                    .child(widgets::section("LIBRARY", count, &theme))
+                    .children((!rows.is_empty()).then(|| widgets::list(rows, &theme)))
+                    .child(widgets::section(
+                        "ADD A MODEL",
+                        "from a file or Hugging Face",
                         &theme,
-                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.import_model(cx)),
-                    ))),
+                    ))
+                    .child(
+                        widgets::card(&theme)
+                            .flex_none()
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .items_end()
+                                    .child(field(
+                                        "Path or file name (required)",
+                                        &theme,
+                                        self.import_source.clone(),
+                                    ))
+                                    .child(widgets::button(
+                                        "models-browse",
+                                        Some("folder"),
+                                        "Browse",
+                                        Kind::Plain,
+                                        false,
+                                        &theme,
+                                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                                            this.browse(cx)
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(field("Registry id", &theme, self.import_id.clone()))
+                                    .child(field("HF repo", &theme, self.import_hf_repo.clone()))
+                                    .child(field("HF token", &theme, self.import_hf_token.clone())),
+                            )
+                            .child(div().flex().justify_end().child(widgets::button(
+                                "models-import",
+                                Some("download"),
+                                if self.busy_import {
+                                    "Importing…"
+                                } else {
+                                    "Import"
+                                },
+                                Kind::Primary,
+                                self.busy_import || import_disabled,
+                                &theme,
+                                cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                                    this.import_model(cx)
+                                }),
+                            ))),
+                    ),
             )
     }
 }

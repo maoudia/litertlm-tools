@@ -4,7 +4,7 @@ use gpui::{ClipboardItem, Context, FontWeight, Window, div, prelude::*, px};
 
 use crate::ServerCmds;
 use crate::integrations::{self, Integration};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, Theme};
 use crate::ui::widgets::{self, Kind};
 
 pub struct IntegrateView {
@@ -44,7 +44,7 @@ impl IntegrateView {
                             .items_center()
                             .justify_center()
                             .size(px(36.))
-                            .rounded_lg()
+                            .rounded(INNER)
                             .bg(theme.accent_soft)
                             .child(widgets::icon(tool.icon, 20., theme.accent)),
                     )
@@ -60,7 +60,7 @@ impl IntegrateView {
                             format!("copy-{name}"),
                             None,
                             copy_label(self.copied, name),
-                            Kind::Primary,
+                            Kind::Tinted,
                             false,
                             theme,
                             cx.listener(move |this, _: &gpui::ClickEvent, _w, cx| {
@@ -83,9 +83,13 @@ impl IntegrateView {
             )
             .children(tool.command.map(|command| {
                 div()
+                    .id(gpui::SharedString::from(format!("command-{name}")))
                     .p_3()
-                    .rounded_lg()
+                    .rounded(INNER)
                     .bg(theme.bg)
+                    // A command never wraps: it scrolls.
+                    .overflow_x_scroll()
+                    .whitespace_nowrap()
                     .font_family("Menlo")
                     .text_xs()
                     .child(command)
@@ -110,28 +114,26 @@ impl gpui::Render for IntegrateView {
             ))
         });
         let spec = crate::ui::active_model(cx);
-        let page = div()
+        let view = div()
             .id("integrate-view")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_6()
-            .pt(px(36.))
             .size_full()
             .overflow_y_scroll()
-            .text_color(theme.fg)
+            .text_color(theme.fg);
+        let page = widgets::page()
             .child(widgets::page_title("Integrations"))
             .when_some(self.error.as_deref(), |this, e| {
                 this.child(widgets::error_banner(e, &theme))
             });
         let (base_url, state_dir) = match target {
             Ok(target) => target,
-            Err(e) => return page.child(widgets::error_banner(&e, &theme)),
+            Err(e) => return view.child(page.child(widgets::error_banner(&e, &theme))),
         };
         let Some(spec) = spec else {
-            return page.child(
-                widgets::card(&theme)
-                    .child("Load a model first, so the commands name the right one."),
+            return view.child(
+                page.child(
+                    widgets::card(&theme)
+                        .child("Load a model first, so the commands name the right one."),
+                ),
             );
         };
         let config = (
@@ -145,12 +147,14 @@ impl gpui::Render for IntegrateView {
                 self.card(tool, config, &theme, cx)
             })
             .collect();
-        page.child(widgets::section(
-            "CONNECT A TOOL",
-            format!("{base_url} · {spec}"),
-            &theme,
-        ))
-        .children(cards)
+        view.child(
+            page.child(widgets::section(
+                "CONNECT A TOOL",
+                format!("{base_url} · {spec}"),
+                &theme,
+            ))
+            .children(cards),
+        )
     }
 }
 

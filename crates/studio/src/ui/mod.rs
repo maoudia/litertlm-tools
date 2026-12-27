@@ -346,18 +346,22 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
+                    .px_3()
                     .pb_2()
                     .child(gpui::img(widgets::APP_ICON).size(px(30.)))
                     .child(div().font_weight(FontWeight::BOLD).child("LMKit Studio")),
             );
         for (group, label, icon, tab) in TABS {
             let active = self.tab == tab;
-            let fg = if active { theme.on_accent } else { theme.fg };
+            let (fg, ink) = if active {
+                (theme.accent, theme.accent)
+            } else {
+                (theme.fg, theme.muted)
+            };
             if let Some(group) = group {
                 nav = nav.child(
                     div()
-                        .px_2()
+                        .px_3()
                         .pt_4()
                         .pb_1()
                         .text_xs()
@@ -374,28 +378,20 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px_2()
+                        .px_3()
                         .py_1p5()
-                        .rounded_lg()
+                        .rounded_full()
                         .text_sm()
                         .text_color(fg)
                         .cursor_pointer()
                         .map(|this| {
                             if active {
-                                this.bg(theme.accent).font_weight(FontWeight::SEMIBOLD)
+                                this.bg(theme.accent_soft).font_weight(FontWeight::SEMIBOLD)
                             } else {
                                 this.hover(|s| s.bg(theme.hover))
                             }
                         })
-                        .child(widgets::icon(
-                            icon,
-                            17.,
-                            if active {
-                                theme.on_accent
-                            } else {
-                                theme.accent
-                            },
-                        ))
+                        .child(widgets::icon(icon, 17., ink))
                         .child(label)
                         .children(widgets::mark(active, format!("on:nav-{label}")))
                         .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _w, cx| {
@@ -414,7 +410,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
+                    .px_3()
                     .pb_2()
                     .text_xs()
                     .text_color(theme.muted)
@@ -780,6 +776,36 @@ mod ui_tests {
         ));
         assert_eq!(options.titlebar.unwrap().title.unwrap(), "LMKit Studio");
         assert_eq!(options.window_min_size, Some(size(px(820.), px(560.))));
+    }
+
+    #[gpui::test]
+    fn every_page_fits_the_smallest_window(cx: &mut gpui::TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (shell, cx) = open(&sandbox, cx);
+        cx.update(|_, cx| set_active_model(Some("alpha,cpu".into()), &sandbox.state(), cx));
+        cx.simulate_resize(size(px(820.), px(5000.)));
+        for (tab, ids) in [
+            (Tab::Server, ["start", "stats-clear", "All time"].as_slice()),
+            (Tab::Network, &["Local network", "save-port", "Responses"]),
+            (
+                Tab::Logs,
+                &["logs-order", "logs-copy", "logs-delete", "range-All time"],
+            ),
+            (Tab::Models, &["load-alpha", "more-alpha", "models-import"]),
+            (Tab::Downloads, &["installed-alpha", "All kinds"]),
+            (Tab::Integrations, &["copy-OpenCode"]),
+            (Tab::Settings, &["settings-storage"]),
+        ] {
+            shell.update(cx, |shell, cx| shell.set_tab(tab, cx));
+            settle(cx, |cx| shown(cx, ids[0]));
+            for id in ids {
+                let bounds = cx.debug_bounds(id).expect(id);
+                assert!(
+                    bounds.left() >= px(212.) && bounds.right() <= px(820. - 24.),
+                    "{id} is at {bounds:?}"
+                );
+            }
+        }
     }
 
     #[gpui::test]

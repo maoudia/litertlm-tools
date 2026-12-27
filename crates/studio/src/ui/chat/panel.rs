@@ -11,12 +11,12 @@ use super::tooling::{asked, brief};
 use super::{ChatView, Fill, open_button};
 use crate::chat_state::Role;
 use crate::ui::system::{self, Readings, gigabytes};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, Theme};
 use crate::ui::webview;
 use crate::ui::widgets;
 use crate::{tools, web};
 
-const WIDTH: f32 = 320.;
+const WIDTH: f32 = 400.;
 /// Readings kept for the graphs, one every `EVERY`.
 const SAMPLES: usize = 60;
 const EVERY: Duration = Duration::from_secs(2);
@@ -29,6 +29,8 @@ pub enum PanelTab {
     Monitor,
     Model,
     Terminal,
+    /// The accelerators, and work given to several models at once.
+    Agents,
     /// One tool call in full, opened from its line in the chat.
     Call,
     /// An HTML page from a reply, opened from its code block.
@@ -37,9 +39,9 @@ pub enum PanelTab {
 
 impl PanelTab {
     fn width(self) -> f32 {
-        // Command output and pages need more room than the other tabs.
-        if matches!(self, PanelTab::Terminal | PanelTab::Page) {
-            WIDTH + 320.
+        // Command output, pages and three lanes need more room than the rest.
+        if matches!(self, PanelTab::Terminal | PanelTab::Agents | PanelTab::Page) {
+            WIDTH + 240.
         } else {
             WIDTH
         }
@@ -184,7 +186,7 @@ fn bars(values: &[u64], top: u64, color: Hsla, theme: &Theme) -> gpui::Div {
         .gap(px(2.))
         .h(px(44.))
         .p_1()
-        .rounded_md()
+        .rounded(INNER)
         .bg(theme.bg)
         .children(values.iter().map(|v| {
             div()
@@ -248,6 +250,9 @@ impl ChatView {
                 }
             })
         });
+        if tab == Some(PanelTab::Agents) {
+            self.watch_lanes(cx);
+        }
         cx.notify();
     }
 
@@ -404,6 +409,7 @@ impl ChatView {
             (PanelTab::Monitor, "Monitor", "panel-monitor"),
             (PanelTab::Model, "Model", "panel-model"),
             (PanelTab::Terminal, "Terminal", "panel-terminal"),
+            (PanelTab::Agents, "Agents", "panel-agents"),
         ]
         .map(|(to, label, id)| {
             widgets::segment(
@@ -427,6 +433,7 @@ impl ChatView {
                 .children(self.voice_card(theme, cx))
                 .children(self.params.clone()),
             PanelTab::Terminal => self.terminal_tab(theme, cx),
+            PanelTab::Agents => self.agents_tab(theme, cx),
             PanelTab::Call => self.call_tab(theme, cx),
             PanelTab::Page => div()
                 .debug_selector(|| "page".to_string())
@@ -780,8 +787,8 @@ mod tests {
             ..Panel::default()
         };
         assert!(panel(None).fits_beside_list(px(600.)));
-        assert!(panel(Some(PanelTab::Context)).fits_beside_list(px(1212.)));
-        assert!(!panel(Some(PanelTab::Terminal)).fits_beside_list(px(1212.)));
+        assert!(panel(Some(PanelTab::Context)).fits_beside_list(px(1292.)));
+        assert!(!panel(Some(PanelTab::Terminal)).fits_beside_list(px(1292.)));
     }
 
     #[test]

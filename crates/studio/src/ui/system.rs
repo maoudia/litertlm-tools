@@ -103,17 +103,21 @@ fn host(r: &mut Readings) {
 #[cfg(not(target_os = "macos"))]
 fn host(_: &mut Readings) {}
 
+/// The memory a process holds, in bytes, and how long it has been up.
+pub fn process(pid: u32) -> (Option<u64>, Option<String>) {
+    let line = output("ps", &["-o", "rss=,etime=", "-p", &pid.to_string()]).unwrap_or_default();
+    let mut parts = line.split_whitespace();
+    let kilobytes = parts.next().and_then(|k| k.parse::<u64>().ok());
+    (kilobytes.map(|k| k * 1024), parts.next().map(String::from))
+}
+
 pub fn read(pid: Option<u32>) -> Readings {
-    let mut r = Readings::default();
-    if let Some(line) = pid.and_then(|p| output("ps", &["-o", "rss=,etime=", "-p", &p.to_string()]))
-    {
-        let mut parts = line.split_whitespace();
-        r.server_bytes = parts
-            .next()
-            .and_then(|k| k.parse::<u64>().ok())
-            .map(|k| k * 1024);
-        r.uptime = parts.next().map(String::from);
-    }
+    let (server_bytes, uptime) = pid.map(process).unwrap_or_default();
+    let mut r = Readings {
+        server_bytes,
+        uptime,
+        ..Readings::default()
+    };
     host(&mut r);
     r
 }

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use lmkit_core::openai::ToolCall;
 use serde_json::{Value, json};
 
+use crate::agent::Job;
 use crate::skills::{self, Skill};
 use crate::web;
 
@@ -221,9 +222,26 @@ pub fn builtin(enabled: &Enabled) -> Vec<Value> {
             crate::agent::TOOL,
             "Hand a self-contained task to a helper with a fresh, empty memory. Use it \
              for work that reads or runs a lot (searching files, several commands) so \
-             this conversation stays short. Describe the task completely: it sees \
-             nothing else. It returns a short answer.",
-            strings(&[("task", "The whole task, with every detail the helper needs")]),
+             this conversation stays short. For independent tasks, call it several \
+             times in the same reply: they run at the same time. Describe each task \
+             completely: it sees nothing else. It returns a short answer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "The whole task, with every detail the helper needs",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": Job::ALL.map(Job::id),
+                        "description": "scout finds facts, builder does work and writes \
+                                        files, reviewer checks work, team does all three in \
+                                        turn for a bigger task",
+                    },
+                },
+                "required": ["task"],
+            }),
         ));
     }
     if !enabled.skills.is_empty() {
@@ -234,6 +252,34 @@ pub fn builtin(enabled: &Enabled) -> Vec<Value> {
         ));
     }
     tools
+}
+
+/// The icon of a call and what it does, in a few words for a person.
+pub fn phrase(call: &ToolCall) -> (&'static str, String) {
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let (icon, verb, key) = match call.name.as_str() {
+        "web_search" => ("globe", "Search", "query"),
+        "web_fetch" => ("globe", "Open", "url"),
+        "run_command" | "terminal_run" => ("terminal", "Run", "command"),
+        "read_file" => ("folder", "Read", "path"),
+        "write_file" => ("pencil", "Write", "path"),
+        "load_skill" => ("book", "Read the skill", "name"),
+        crate::agent::TOOL => {
+            let job = Job::named(args["kind"].as_str().unwrap_or_default());
+            (job.icon(), job.label(), "task")
+        }
+        name => ("plug", name, ""),
+    };
+    // Else the first text among the arguments, or all of them.
+    let first = || args.as_object()?.values().find_map(Value::as_str);
+    let about = args[key].as_str().or_else(first).unwrap_or(&call.arguments);
+    let colon = if call.name == crate::agent::TOOL {
+        ":"
+    } else {
+        ""
+    };
+    let line = format!("{verb}{colon} {}", about.replace('\n', " "));
+    (icon, crate::agent::cut(&line, crate::agent::SHOWN))
 }
 
 /// Whether `call` may run without asking the user. `read_only` is what an
@@ -333,7 +379,8 @@ impl Context {
             }
             crate::agent::TOOL => {
                 let config = self.agent.as_ref().ok_or("no model to ask")?;
-                crate::agent::run(config, self, arg("task")?)?
+                let job = Job::named(args["kind"].as_str().unwrap_or_default());
+                crate::agent::run(config, self, job, arg("task")?)?
             }
             _ => self.skill(arg("name")?)?,
         };
@@ -452,6 +499,56 @@ pub fn shell(dir: &Path, line: &str, limit: Duration) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_is_told_in_words() {
+        let told = |name: &str, arguments: &str| {
+            phrase(&ToolCall {
+                id: "c".into(),
+                name: name.into(),
+                arguments: arguments.into(),
+            })
+        };
+        for (name, arguments, icon, text) in [
+            ("web_search", r#"{"query":"a\nb"}"#, "globe", "Search a b"),
+            (
+                "web_fetch",
+                r#"{"url":"https://a.example"}"#,
+                "globe",
+                "Open https://a.example",
+            ),
+            ("run_command", r#"{"command":"ls"}"#, "terminal", "Run ls"),
+            ("read_file", r#"{"path":"a.txt"}"#, "folder", "Read a.txt"),
+            (
+                "write_file",
+                r#"{"content":"x","path":"b"}"#,
+                "pencil",
+                "Write b",
+            ),
+            (
+                "load_skill",
+                r#"{"name":"pdf"}"#,
+                "book",
+                "Read the skill pdf",
+            ),
+            (
+                "run_agent",
+                r#"{"kind":"scout","task":"look"}"#,
+                "search",
+                "Scout: look",
+            ),
+            ("run_agent", r#"{"task":"look"}"#, "pencil", "Builder: look"),
+            ("git__log", r#"{"n":1,"repo":"r"}"#, "plug", "git__log r"),
+            ("git__log", "not json", "plug", "git__log not json"),
+        ] {
+            assert_eq!(told(name, arguments), (icon, text.to_string()));
+        }
+        let long = told(
+            "run_command",
+            &json!({"command": "x".repeat(200)}).to_string(),
+        );
+        assert!(long.1.ends_with('…') && long.1.chars().count() == 91);
+    }
 
     fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall {

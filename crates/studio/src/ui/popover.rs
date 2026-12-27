@@ -7,15 +7,18 @@ use gpui::{
     point, prelude::*, px, relative, size,
 };
 
+use crate::engine::Backend;
 use crate::ui::menubar::{self, Action, Monitor};
 use crate::ui::models::ModelsView;
 use crate::ui::system::{gigabytes, npu_state};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{INNER, PANEL, Theme};
 use crate::ui::widgets;
 use crate::ui::{Env, Tab};
 
 const WIDTH: f32 = 320.;
-const HEIGHT: f32 = 512.;
+/// With one server; each more adds a line.
+const HEIGHT: f32 = 500.;
+const LINE: f32 = 24.;
 
 /// Where the panel goes: centred under the icon, on the screen. The icon's
 /// frame is in physical pixels from the top left.
@@ -43,7 +46,7 @@ fn group(theme: &Theme) -> gpui::Div {
         .flex_none()
         .gap_2()
         .p_2p5()
-        .rounded_xl()
+        .rounded(INNER)
         .bg(theme.track)
 }
 
@@ -58,9 +61,9 @@ fn chip(id: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<gpui::Div>
         .items_center()
         .justify_center()
         .gap_1p5()
-        .px_2()
+        .px_2p5()
         .py_1p5()
-        .rounded_lg()
+        .rounded_full()
         .bg(theme.card)
         .border_1()
         .border_color(theme.border)
@@ -110,7 +113,10 @@ fn split(total: Option<u64>, used: u64, gpu: u64) -> (f32, f32) {
 fn picked_label(loading: Option<String>, model: Option<&str>, running: bool) -> String {
     match (loading, model) {
         (Some(name), _) => format!("Loading {name}…"),
-        (None, Some(spec)) if running => spec.replace(',', " · "),
+        (None, Some(spec)) if running => {
+            let (id, _) = crate::engine::split_spec(spec);
+            crate::ui::chat::short(id).to_string()
+        }
         _ => "Choose a model".to_string(),
     }
 }
@@ -240,11 +246,18 @@ impl Panel {
             .collect();
         let (can_toggle, can_restart) = monitor.can();
         let running = health.running;
+        let toggle = monitor.toggle_label();
+        let health_at = health
+            .model
+            .as_deref()
+            .filter(|_| running)
+            .and_then(|spec| crate::engine::split_spec(spec).1);
         let address = format!("http://{}/v1", health.address);
         let list: Vec<_> = choices
             .into_iter()
             .map(|(id, name, details)| {
                 chip(format!("pick-{id}"), theme)
+                    .rounded(INNER)
                     .flex_col()
                     .items_start()
                     .gap_0()
@@ -269,15 +282,18 @@ impl Panel {
         };
         // Stopping cuts off whoever is using the server, so it is red.
         let (icon, label, ink, fill) = if running {
-            ("stop", "Stop Server", theme.danger, theme.danger_bg)
+            ("stop", toggle, theme.danger, theme.danger_bg)
         } else {
-            ("play", "Start Server", theme.fg, theme.card)
+            ("play", toggle, theme.fg, theme.card)
         };
+        // Its accelerator is told by the icon.
+        let at = health_at.map_or("cube", |b| b.id());
         group(theme)
             .child(
                 chip("panel-model", theme)
                     .justify_between()
-                    .child(div().min_w_0().truncate().child(picked))
+                    .child(widgets::icon(at, 14., theme.muted))
+                    .child(div().flex_1().min_w_0().truncate().child(picked))
                     .child("⌄")
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
                         this.picking = !this.picking;
@@ -338,12 +354,42 @@ impl Panel {
                 .child(div().size(px(6.)).rounded_full().bg(color))
                 .child(text)
         };
-        let loaded = health.model.as_ref().filter(|_| health.running);
+        // The accelerator, the model and the memory of each server.
+        let servers = health.servers.iter().map(|server| {
+            let id = server.lane.map_or("chat", |b| b.id());
+            let name = match (&server.model, server.lane) {
+                (Some(id), _) => crate::ui::chat::short(&crate::ui::model_name(id, cx)).to_string(),
+                (None, Some(_)) => "Loading…".into(),
+                (None, None) => "No model loaded".into(),
+            };
+            let chip = server.backend.map_or_else(
+                || div().child(widgets::icon("server", 13., theme.muted)),
+                |b| widgets::accelerator(b, 13., theme.accent),
+            );
+            div()
+                .debug_selector(move || format!("panel-server-{id}"))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .child(chip.w(px(48.)).font_weight(FontWeight::SEMIBOLD))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family("Menlo")
+                        .child(amount(server.bytes)),
+                )
+        });
+        let none = health.servers.is_empty().then(|| {
+            div()
+                .text_xs()
+                .text_color(theme.muted)
+                .child("No server of this app runs.")
+        });
         group(theme)
-            .child(div().text_xs().truncate().child(loaded.map_or_else(
-                || "None loaded — models load on demand".to_string(),
-                |spec| spec.replace(',', " · "),
-            )))
+            .children(servers.collect::<Vec<_>>())
+            .children(none)
             .child(
                 div()
                     .flex()
@@ -387,19 +433,33 @@ impl Panel {
         let past = |i: usize| -> Vec<u64> { monitor.history.iter().filter_map(|h| h[i]).collect() };
         let percent = |v: Option<u64>| v.map_or("–".to_string(), |v| format!("{v}%"));
         group(theme)
-            .child(line(
-                "CPU (blue) · GPU (green)",
-                format!(
-                    "{} · {}",
-                    percent(now.cpu_percent),
-                    percent(now.gpu_percent)
-                ),
-            ))
-            .child(graph(vec![(past(0), theme.accent), (past(1), theme.ok)]))
-            .children(
-                now.npu_busy
-                    .map(|busy| line("NPU (Neural Engine)", npu_state(busy).into())),
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .children(
+                        [
+                            (Backend::Cpu, theme.accent, now.cpu_percent),
+                            (Backend::Gpu, theme.ok, now.gpu_percent),
+                        ]
+                        .map(|(chip, ink, load)| {
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(widgets::accelerator(chip, 13., ink))
+                                .child(div().font_family("Menlo").child(percent(load)))
+                        }),
+                    )
+                    .children(now.npu_busy.map(|busy| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(widgets::accelerator(Backend::Npu, 13., theme.muted))
+                            .child(npu_state(busy))
+                    })),
             )
+            .child(graph(vec![(past(0), theme.accent), (past(1), theme.ok)]))
     }
 }
 
@@ -408,14 +468,17 @@ impl gpui::Render for Panel {
         let theme = Theme::new(cx);
         let server = self.server(&theme, cx);
         let monitor = self.monitor.read(cx);
-        let (state, color) = if monitor.busy {
-            ("Working…", theme.warn)
+        let count = monitor.health.servers.len();
+        let (state, color): (SharedString, _) = if monitor.busy {
+            ("Working…".into(), theme.warn)
+        } else if count > 1 {
+            (format!("{count} servers").into(), theme.ok)
         } else if monitor.health.running {
-            ("Running", theme.ok)
+            ("Running".into(), theme.ok)
         } else if monitor.health.outside {
-            ("Started outside the app", theme.warn)
+            ("Started outside the app".into(), theme.warn)
         } else {
-            ("Stopped", theme.muted)
+            ("Stopped".into(), theme.muted)
         };
         let error = monitor
             .error
@@ -423,6 +486,7 @@ impl gpui::Render for Panel {
             .or_else(|| self.models.read(cx).error.clone());
         let tile = |id: &'static str, icon: &'static str, label: &'static str, fg: Hsla| {
             chip(id, &theme)
+                .rounded(INNER)
                 .flex_1()
                 .flex_col()
                 .gap_1()
@@ -460,6 +524,7 @@ impl gpui::Render for Panel {
             .gap_2()
             .p_3()
             .size_full()
+            .rounded(PANEL)
             .bg(theme.card)
             .border_1()
             .border_color(theme.field_border)
@@ -526,7 +591,7 @@ pub fn toggle(monitor: &Entity<Monitor>, env: &Env, at: Point<Pixels>, cx: &mut 
         return;
     }
     monitor.update(cx, |m, cx| m.refresh(cx));
-    let options = panel_window(at);
+    let options = panel_window(at, monitor.read(cx).health.servers.len());
     let (monitor, env) = (monitor.clone(), env.clone());
     let opened = cx.open_window(options, |window, cx| {
         cx.new(|cx| {
@@ -551,15 +616,20 @@ pub fn toggle(monitor: &Entity<Monitor>, env: &Env, at: Point<Pixels>, cx: &mut 
 }
 
 /// The panel: a free popup where the menu bar is, with no title bar and not movable.
-fn panel_window(at: Point<Pixels>) -> WindowOptions {
+fn panel_window(at: Point<Pixels>, servers: usize) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             at,
-            size(px(WIDTH), px(HEIGHT)),
+            size(
+                px(WIDTH),
+                px(HEIGHT + LINE * servers.saturating_sub(1) as f32),
+            ),
         ))),
         titlebar: None,
         kind: WindowKind::PopUp,
         is_movable: false,
+        // The panel draws its own round corners.
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
         ..Default::default()
     }
 }
@@ -590,7 +660,7 @@ mod tests {
             picked_label(Some("Gemma".into()), Some("x"), true),
             "Loading Gemma…"
         );
-        assert_eq!(picked_label(None, Some("gemma,npu"), true), "gemma · npu");
+        assert_eq!(picked_label(None, Some("gemma,npu"), true), "gemma");
         assert_eq!(
             picked_label(None, Some("gemma,npu"), false),
             "Choose a model"
@@ -614,11 +684,13 @@ mod tests {
     #[test]
     fn the_panel_is_a_free_popup_at_the_menu_bar() {
         let at = gpui::point(gpui::px(3.), gpui::px(4.));
-        let options = panel_window(at);
-        assert!(matches!(
-            options.window_bounds,
-            Some(WindowBounds::Windowed(b)) if b.origin == at && b.size == gpui::size(gpui::px(WIDTH), gpui::px(HEIGHT))
-        ));
+        let options = panel_window(at, 0);
+        for (servers, height) in [(0, HEIGHT), (1, HEIGHT), (3, HEIGHT + 48.)] {
+            assert!(matches!(
+                panel_window(at, servers).window_bounds,
+                Some(WindowBounds::Windowed(b)) if b.origin == at && b.size == gpui::size(gpui::px(WIDTH), gpui::px(height))
+            ));
+        }
         assert!(options.titlebar.is_none());
         assert!(matches!(options.kind, WindowKind::PopUp));
         assert!(!options.is_movable);
@@ -727,9 +799,21 @@ mod tests {
             m.health.system.npu_busy = Some(true);
             m.history.push_back([Some(95), None]);
             m.history.push_back([Some(20), Some(40)]);
+            let lane = |b, model: Option<&str>| crate::lanes::Served {
+                lane: Some(b),
+                backend: Some(b),
+                model: model.map(Into::into),
+                ..Default::default()
+            };
+            m.health.servers.push(lane(Backend::Npu, Some("org/tiny")));
+            m.health.servers.push(lane(Backend::Cpu, None));
+            m.health.servers.push(Default::default());
             cx.notify();
         });
         cx.run_until_parked();
+        for id in ["chat", "npu", "cpu"] {
+            assert!(shown(cx, format!("panel-server-{id}")), "{id}");
+        }
         click(cx, "toggle");
         settle(cx, |cx| {
             monitor.read_with(cx, |m, _| !m.health.running && !m.busy)
