@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use gpui::{
@@ -240,6 +241,11 @@ pub struct ChatView {
     pool: crate::lanes::Pool,
     /// The Agents tab: a model on each accelerator, and the work given there.
     agents: agents::Agents,
+    /// When the work on each question began, by its place, and how long it
+    /// took once it has ended.
+    work: std::collections::HashMap<usize, (Instant, Option<Duration>)>,
+    /// Questions whose steps are put away.
+    folded: HashSet<usize>,
     /// Replies whose reasoning is unfolded.
     thought_open: std::collections::HashSet<usize>,
     /// HTML blocks switched between their code and their page.
@@ -360,6 +366,8 @@ impl ChatView {
             helpers: Default::default(),
             pool: Default::default(),
             agents: agents::Agents::new(cx),
+            work: Default::default(),
+            folded: Default::default(),
             thought_open: Default::default(),
             flipped: Default::default(),
             rail_hover: None,
@@ -445,6 +453,8 @@ impl ChatView {
             self.rounds = 0;
         }
         self.sending = true;
+        let asked = Instant::now();
+        self.follow(cx);
         let mut kept = self.state.clone();
         kept.msgs.truncate(replace_from.unwrap_or(kept.msgs.len()));
         let history = kept.history();
@@ -543,6 +553,9 @@ impl ChatView {
                             view.state.resume(turn);
                         } else {
                             view.state.start_turn(turn, prompt, attachments);
+                            let at = view.state.msgs.len() - 1;
+                            view.work.insert(at, (asked, None));
+                            view.folded.remove(&at);
                         }
                         view.state.preset = preset;
                         if draft {
@@ -908,6 +921,7 @@ impl ChatView {
                 self.state.error = self.state.error.take().map(|e| engine::explain(&e));
                 self.restore_draft(cx);
             }
+            self.clock_out();
         }
         cx.notify();
     }
@@ -949,6 +963,9 @@ impl ChatView {
         self.usage_open = None;
         self.rail_hover = None;
         self.speech = None;
+        self.work.clear();
+        self.folded.clear();
+        self.thought_open.clear();
         self.close_call(cx);
     }
 
@@ -1453,7 +1470,8 @@ fn attachment_view(a: &Attachment, theme: &Theme) -> gpui::AnyElement {
 }
 
 fn turn(
-    (i, m): (usize, ChatMsg),
+    // The last two: whether it begins and ends the answer to a question.
+    (i, m, first, closing): (usize, ChatMsg, bool, bool),
     (actions, cards): (Option<Vec<gpui::AnyElement>>, Vec<gpui::AnyElement>),
     usage: Option<gpui::Div>,
     on_tokens: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -1482,106 +1500,107 @@ fn turn(
             );
     }
     let content = m.content;
-    let pending = if m.usage.is_some() {
-        "Only thinking, no answer."
-    } else {
-        "Thinking…"
+    let (tokens, thinks) = (
+        m.usage.as_ref().map(|u| u.reasoning_tokens),
+        m.usage.is_none(),
+    );
+    let thoughts = match (tokens, m.thought.lines().rfind(|l| !l.trim().is_empty())) {
+        (Some(n), line) => {
+            (thought(n) || line.is_some()).then(|| format!("Thought for {n} tokens"))
+        }
+        // Its last line, live, for as long as it says nothing else.
+        (None, Some(line)) if content.is_empty() => Some(line.trim().to_string()),
+        (None, line) => line.map(|_| "Thought".into()),
     };
-    row.child(gpui::img(widgets::APP_ICON).size(px(26.)).flex_none())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap_2()
-                .children(m.preset.map(|name| {
+    row.map(|this| {
+        if first {
+            this.child(gpui::img(widgets::APP_ICON).size(px(26.)).flex_none())
+        } else {
+            // The same work goes on: one icon for all of it, lines closer.
+            this.pl(px(38.)).mt(px(-12.))
+        }
+    })
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .children(m.preset.map(|name| {
+                div()
+                    .flex()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme.muted)
+                    .child(widgets::icon("persona", 12., theme.muted))
+                    .child(name)
+            }))
+            .children(thoughts.map(|label| {
+                let text = m.thought.clone();
+                let foldable = !text.is_empty();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        widgets::activity("brain", label, false, theme)
+                            .id(("chat-thought", i))
+                            .debug_selector(move || format!("chat-thought-{i}"))
+                            .when(foldable, |d| d.cursor_pointer().on_click(unfold))
+                            .children(foldable.then_some(if open { "▾" } else { "▸" })),
+                    )
+                    .children((foldable && open).then(|| {
+                        div()
+                            .debug_selector(move || format!("chat-thought-text-{i}"))
+                            .pl_3()
+                            .border_l_2()
+                            .border_color(theme.field_border)
+                            .text_sm()
+                            .text_color(theme.muted)
+                            .child(text)
+                    }))
+            }))
+            .children(if !content.is_empty() {
+                Some(reply(i, &content, theme, Some(previews)))
+            } else {
+                // A reply that only asks for tools has nothing to say yet,
+                // and one that thinks shows it above.
+                (cards.is_empty() && !thinks).then(|| {
                     div()
-                        .flex()
-                        .gap_1()
-                        .items_center()
-                        .text_xs()
                         .text_color(theme.muted)
-                        .child(widgets::icon("persona", 12., theme.muted))
-                        .child(name)
-                }))
-                .children(
-                    m.usage
-                        .as_ref()
-                        .map(|u| u.reasoning_tokens)
-                        .filter(|&n| thought(n) || !m.thought.is_empty())
-                        .map(|tokens| {
-                            let text = m.thought.clone();
-                            let foldable = !text.is_empty();
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id(("chat-thought", i))
-                                        .debug_selector(move || format!("chat-thought-{i}"))
-                                        .flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(theme.muted)
-                                        .when(foldable, |d| d.cursor_pointer().on_click(unfold))
-                                        .child(widgets::icon("brain", 12., theme.muted))
-                                        .child(format!("Thought for {tokens} tokens"))
-                                        .children(foldable.then_some(if open {
-                                            "▾"
-                                        } else {
-                                            "▸"
-                                        })),
-                                )
-                                .children((foldable && open).then(|| {
-                                    div()
-                                        .debug_selector(move || format!("chat-thought-text-{i}"))
-                                        .pl_3()
-                                        .border_l_2()
-                                        .border_color(theme.field_border)
-                                        .text_sm()
-                                        .text_color(theme.muted)
-                                        .child(text)
-                                }))
-                        }),
-                )
-                .children(if !content.is_empty() {
-                    Some(reply(i, &content, theme, Some(previews)))
-                } else {
-                    // A reply that only asks for tools has nothing to say yet.
-                    cards
-                        .is_empty()
-                        .then(|| div().text_color(theme.muted).child(pending))
+                        .child("Only thinking, no answer.")
                 })
-                .children(cards)
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .items_center()
-                        .child(copy_button(format!("chat-copy-{i}"), content, theme))
-                        .children(actions.into_iter().flatten())
-                        .children(m.usage.map(|u| {
-                            let time = u.clock(jiff::tz::TimeZone::system());
-                            div()
-                                .id(("chat-tokens", i))
-                                .debug_selector(move || format!("chat-tokens-{i}"))
-                                .cursor_pointer()
-                                .on_click(on_tokens)
-                                .pl_2()
-                                .text_xs()
-                                .text_color(theme.muted)
-                                .child(match time {
-                                    Some(time) => format!("{time} · {}", u.summary()),
-                                    None => u.summary(),
-                                })
-                        })),
-                )
-                .children(usage),
-        )
+            })
+            .children(cards)
+            // A step on the way needs no buttons of its own.
+            .children(closing.then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .items_center()
+                    .child(copy_button(format!("chat-copy-{i}"), content, theme))
+                    .children(actions.into_iter().flatten())
+                    .children(m.usage.map(|u| {
+                        let time = u.clock(jiff::tz::TimeZone::system());
+                        div()
+                            .id(("chat-tokens", i))
+                            .debug_selector(move || format!("chat-tokens-{i}"))
+                            .cursor_pointer()
+                            .on_click(on_tokens)
+                            .pl_2()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .child(match time {
+                                Some(time) => format!("{time} · {}", u.summary()),
+                                None => u.summary(),
+                            })
+                    }))
+            }))
+            .children(usage),
+    )
 }
 
 /// How opaque "Thinking…" is `delta` of the way through a beat.
@@ -1590,7 +1609,7 @@ fn pulse(delta: f32) -> f32 {
 }
 
 /// The assistant's side of a turn that has not produced anything yet.
-fn waiting(theme: &Theme) -> gpui::Div {
+fn waiting(what: String, theme: &Theme) -> gpui::Div {
     use gpui::{Animation, AnimationExt};
     div()
         .debug_selector(|| "chat-waiting".to_string())
@@ -1598,11 +1617,9 @@ fn waiting(theme: &Theme) -> gpui::Div {
         .flex_none()
         .gap_3()
         .items_center()
-        .child(gpui::img(widgets::APP_ICON).size(px(26.)).flex_none())
         .child(
-            div()
-                .text_color(theme.muted)
-                .child("Thinking…")
+            widgets::activity("brain", what, false, theme)
+                .pl(px(38.))
                 .with_animation(
                     "waiting",
                     Animation::new(std::time::Duration::from_millis(1400)).repeat(),
@@ -2057,7 +2074,6 @@ impl gpui::Render for ChatView {
         if std::mem::take(&mut self.focus_next) {
             self.focus_input(window, cx);
         }
-        let unanswered = busy && messages.last().is_some_and(|m| m.role == Role::User);
         let transcript = div()
             .id("chat-messages")
             .flex_1()
@@ -2145,22 +2161,33 @@ impl gpui::Render for ChatView {
                     }
                     cx.notify();
                 });
-                column().child(turn(
-                    (i, m),
-                    (actions, cards),
-                    usage,
-                    tokens,
-                    (open, unfold),
-                    Previews {
-                        view: cx.weak_entity(),
-                        newest: i + 1 == count && !busy,
-                        flipped: flipped.clone(),
-                        covered: self.menu.is_some(),
-                    },
-                    &theme,
-                ))
+                let first = i == 0 || self.state.msgs[i - 1].role == Role::User;
+                let work = (m.role == Role::User)
+                    .then(|| self.work_line(i, &theme, cx))
+                    .flatten();
+                // Still a child of the scrolled box, which the rail counts.
+                column()
+                    .when(self.put_away(i), |this| this.hidden())
+                    .child(turn(
+                        (i, m, first, closing),
+                        (actions, cards),
+                        usage,
+                        tokens,
+                        (open, unfold),
+                        Previews {
+                            view: cx.weak_entity(),
+                            newest: i + 1 == count && !busy,
+                            flipped: flipped.clone(),
+                            covered: self.menu.is_some(),
+                        },
+                        &theme,
+                    ))
+                    .children(work)
             }))
-            .children(unanswered.then(|| column().child(waiting(&theme))));
+            .children(
+                self.waits_for()
+                    .map(|what| column().child(waiting(what, &theme))),
+            );
 
         let rail = self.rail(&messages, &theme, cx);
         let transcript = div()
@@ -4550,7 +4577,7 @@ mod ui_tests {
         }];
         set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
         let watch = crate::agent::Watch::default();
-        watch.log("ran read_file".into());
+        watch.log("folder", "Read a.txt");
         view.update(cx, |v, _| {
             v.helpers
                 .insert("c".into(), crate::agent::Watched(watch.clone()))
@@ -4560,6 +4587,112 @@ mod ui_tests {
         assert!(shown(cx, "helper-stop-1-0"));
         click(cx, "helper-stop-1-0");
         assert!(watch.stopped());
+    }
+
+    #[gpui::test]
+    fn the_work_on_a_question_is_told_as_it_goes_and_can_be_put_away(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let call = |id: &str, name: &str, result: Option<&str>| crate::chat_state::Call {
+            call: lmkit_core::openai::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: r#"{"task":"look","path":"a.txt"}"#.into(),
+            },
+            result: result.map(Into::into),
+            running: result.is_none(),
+        };
+        let step = |calls| {
+            let mut reply = msg(Role::Assistant, "");
+            reply.calls = calls;
+            reply
+        };
+        let waits = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.waits_for());
+        let redraw = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        // Agents at work: the clock runs, and the end of the chat says so.
+        let agent = |id| call(id, crate::agent::TOOL, None);
+        let read = step(vec![call("r", "read_file", Some("hello"))]);
+        let both = vec![
+            msg(Role::User, "go"),
+            read.clone(),
+            step(vec![agent("a"), agent("b")]),
+        ];
+        set_msgs(&view, both, cx);
+        view.update(cx, |v, _| {
+            v.work.insert(0, (Instant::now(), None));
+        });
+        redraw(cx);
+        assert!(shown(cx, "work-0-Working") && shown(cx, "chat-waiting"));
+        assert_eq!(waits(cx).unwrap(), "Waiting on 2 agents…");
+        // A step on the way has no buttons.
+        assert!(!shown(cx, "chat-copy-1") && shown(cx, "chat-copy-2"));
+        view.update(cx, |v, _| {
+            v.state.msgs[2].calls.pop();
+        });
+        assert_eq!(waits(cx).unwrap(), "Waiting on an agent…");
+
+        // An agent that has ended keeps its steps.
+        let watch = crate::agent::Watch::default();
+        watch.log("folder", "Read a.txt");
+        watch.rest_for_test(Duration::from_secs(3));
+        view.update(cx, |v, cx| {
+            v.helpers
+                .insert("a".into(), crate::agent::Watched(watch.clone()));
+            v.state.msgs[2].calls[0].running = false;
+            v.state.msgs[2].calls[0].result = Some("found".into());
+            v.state.busy = true;
+            v.forget_agents();
+            v.clock_out();
+            assert!(v.work[&0].1.is_none(), "not over yet");
+            cx.notify();
+        });
+        redraw(cx);
+        assert!(shown(cx, "step-2-0-0") && !shown(cx, "helper-stop-2-0"));
+        assert_eq!(waits(cx).unwrap(), "Thinking…");
+
+        // What it reasons shows while it does.
+        let mut thinking = msg(Role::Assistant, "");
+        thinking.thought = "first\nthen that\n".into();
+        view.update(cx, |v, _| v.state.msgs.push(thinking));
+        redraw(cx);
+        assert!(shown(cx, "chat-thought-3"));
+        assert_eq!(waits(cx), None);
+
+        // Over: the steps can be put away, the answer stays.
+        view.update(cx, |v, _| {
+            v.state.msgs[3].content = "Done.".into();
+            v.state.busy = false;
+            v.clock_out();
+            assert!(v.work[&0].1.is_some());
+        });
+        redraw(cx);
+        assert!(shown(cx, "work-0-Worked") && shown(cx, "call-1-0"));
+        click(cx, "work-0");
+        assert!(!shown(cx, "call-1-0") && !shown(cx, "call-2-0"));
+        assert!(shown(cx, "chat-copy-3"));
+        click(cx, "work-0");
+        assert!(shown(cx, "call-1-0"));
+
+        // Read back from disk there is no time, only the steps.
+        view.update(cx, |v, _| v.work.clear());
+        redraw(cx);
+        assert!(shown(cx, "work-0-2"));
+        let mut asks = call("q", "run_command", None);
+        asks.running = false;
+        set_msgs(&view, vec![msg(Role::User, "go"), step(vec![asks])], cx);
+        assert!(shown(cx, "work-0-Waiting"));
+        // A plain answer has no such line.
+        set_msgs(
+            &view,
+            vec![msg(Role::User, "hi"), msg(Role::Assistant, "yo")],
+            cx,
+        );
+        assert!(!shown(cx, "work-0"));
+        assert_eq!(waits(cx), None);
     }
 
     #[gpui::test]
@@ -4913,6 +5046,13 @@ mod ui_tests {
         }
         later(cx);
 
+        // Its steps are put away once it is done, and come back on a click.
+        assert!(!shown(cx, "step-run-0-0"));
+        click(cx, "run-steps-0");
+        assert!(shown(cx, "step-run-0-0"));
+        click(cx, "job-scout");
+        assert!(shown(cx, "on:job-scout") && !shown(cx, "on:job-builder"));
+
         click(cx, "run-copy-0");
         assert_eq!(clipboard(cx), "Hello **there**");
         click(cx, "run-add-1");
@@ -4923,6 +5063,13 @@ mod ui_tests {
         sandbox.serve(|_| (500, r#"{"error":{"message":"out of memory"}}"#.into()));
         give(&view, "one more", cx);
         settle(cx, |cx| shown(cx, "run-2-failed"));
+        assert!(
+            sandbox
+                .requests()
+                .last()
+                .unwrap()
+                .contains("You are a scout")
+        );
         assert!(top(cx, "run-2") < top(cx, "run-1"));
         crate::lanes::stop_all(&main_of(&sandbox)).unwrap();
     }

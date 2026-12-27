@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use lmkit_studio::ServerCmds;
-use lmkit_studio::agent::{self, Watch};
+use lmkit_studio::agent::{self, Job, Watch};
 use lmkit_studio::lanes::{self, Pool};
 use lmkit_studio::tools::{Approval, Context, Enabled};
 
@@ -54,34 +54,50 @@ fn every_accelerator_answers_at_the_same_time() {
         let config = agent::Config {
             watch: Watch::default(),
             seats,
+            chat: None,
             pool: Pool::default(),
             windows: Default::default(),
         };
-        let began = Instant::now();
-        let answers: Vec<_> = std::thread::scope(|scope| {
-            let runs: Vec<_> = (0..3)
-                .map(|_| {
-                    let watch = Watch::default();
-                    let config = agent::Config {
-                        watch: watch.clone(),
-                        ..config.clone()
-                    };
-                    let context = &context;
-                    scope.spawn(move || {
-                        let task = "Read the file note.txt and tell me the code word.";
-                        (agent::run(&config, context, task), watch)
+        [Job::Builder, Job::Team].map(|job| {
+            let began = Instant::now();
+            let answers: Vec<_> = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..3)
+                    .map(|_| {
+                        let watch = Watch::default();
+                        let config = agent::Config {
+                            watch: watch.clone(),
+                            ..config.clone()
+                        };
+                        let context = &context;
+                        scope.spawn(move || {
+                            let task = "Read the file note.txt and tell me the code word.";
+                            (agent::run(&config, context, job, task), watch)
+                        })
                     })
-                })
-                .collect();
-            runs.into_iter().map(|run| run.join().unwrap()).collect()
-        });
-        println!("three agents done in {:.1?}", began.elapsed());
-        answers
+                    .collect();
+                runs.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            println!("three {job:?} tasks done in {:.1?}", began.elapsed());
+            answers
+        })
     });
     lanes::stop_all(&main).unwrap();
-    let ran = ran.unwrap();
+    let [ran, teams] = ran.unwrap();
     for (answer, watch) in &ran {
-        println!("{:?} {:?} {answer:?}", watch.at(), watch.last(9));
+        println!("{:?} {answer:?}", watch.at());
+    }
+    let mut at = std::collections::HashSet::new();
+    for (answer, watch) in teams {
+        for step in watch.steps() {
+            println!("{:?} {}", step.took.unwrap(), step.text);
+            at.extend(step.heads.then_some(step.text));
+        }
+        let answer = answer.unwrap();
+        println!("=> {answer}\n");
+        assert!(answer.contains("**Review:**"));
+    }
+    for chip in ["GPU", "NPU", "CPU"] {
+        assert!(at.iter().any(|who| who.ends_with(chip)), "{at:?}");
     }
     let used: std::collections::HashSet<_> = ran.iter().map(|(_, w)| w.at().unwrap().0).collect();
     assert_eq!(used.len(), 3, "each had an accelerator of its own");

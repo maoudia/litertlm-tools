@@ -9,7 +9,7 @@ use gpui::{Context, Entity, FontWeight, Hsla, Task, div, prelude::*};
 use super::panel::PanelTab;
 use super::tooling::asked;
 use super::{ChatView, Menu, copy_button, menu_panel, menu_title, reply, short};
-use crate::agent::{self, Watch, Watched};
+use crate::agent::{self, Job, Watch, Watched};
 use crate::engine::{Backend, split_spec};
 use crate::lanes::{self, Lane, Seat};
 use crate::ui::ActiveModel;
@@ -17,8 +17,6 @@ use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::{INNER, PANEL, Theme};
 use crate::ui::widgets::{self, Kind};
 
-/// Steps shown under a working agent.
-const STEPS: usize = 6;
 /// Between two looks at the lanes.
 const LOOK: Duration = Duration::from_secs(2);
 /// Between two redraws while something is under way.
@@ -53,7 +51,10 @@ impl Post {
 /// A task given in the Agents tab.
 struct Run {
     id: usize,
+    job: Job,
     task: String,
+    /// Whether its steps are put away.
+    folded: bool,
     watch: Watched,
     /// How long it took and what came of it, once it has ended.
     done: Option<(Duration, Result<String, String>)>,
@@ -67,6 +68,8 @@ pub(super) struct Agents {
     /// Whether a redraw is under way every [`BEAT`].
     following: bool,
     tasks: Entity<TextInput>,
+    /// Who the next tasks go to.
+    job: Job,
     /// Newest first.
     runs: Vec<Run>,
     /// Tasks given so far, for the next one's id.
@@ -94,6 +97,7 @@ impl Agents {
             looking: None,
             following: false,
             tasks,
+            job: Job::default(),
             runs: Vec::new(),
             given: 0,
             start: Lane::start,
@@ -130,11 +134,16 @@ pub(super) fn apart<T: Send + 'static>(
 }
 
 /// `4 s`, or `2 min 5 s`.
-fn took(time: Duration) -> String {
+pub(super) fn took(time: Duration) -> String {
     match time.as_secs() {
         s if s < 60 => format!("{s} s"),
         s => format!("{} min {} s", s / 60, s % 60),
     }
+}
+
+/// `1 step`, or `4 steps`.
+pub(super) fn counted(steps: usize) -> String {
+    format!("{steps} step{}", if steps == 1 { "" } else { "s" })
 }
 
 /// `NPU · 53 tok/s`, or that it waits for a free model.
@@ -204,13 +213,14 @@ impl ChatView {
 
     /// Let go of the agents of a chat that was left or a reply taken back,
     /// which stops them.
-    fn forget_agents(&mut self) {
-        let calls = self.state.msgs.last().into_iter().flat_map(|m| &m.calls);
-        let running: Vec<String> = calls
-            .filter(|c| c.running)
+    pub(super) fn forget_agents(&mut self) {
+        // One that has ended keeps its steps on screen.
+        let calls = self.state.msgs.iter().flat_map(|m| &m.calls);
+        let seen: Vec<String> = calls
+            .filter(|c| c.running || c.result.is_some())
             .map(|c| c.call.id.clone())
             .collect();
-        self.helpers.retain(|id, _| running.contains(id));
+        self.helpers.retain(|id, _| seen.contains(id));
     }
 
     /// Redraw while an agent works or a lane starts.
@@ -225,7 +235,7 @@ impl ChatView {
                 let going = this.update(cx, |view, cx| {
                     cx.notify();
                     view.forget_agents();
-                    view.agents.following = view.running()
+                    view.agents.following = view.at_work()
                         || view.agents.starting()
                         || view.agents.working().next().is_some();
                     view.agents.following
@@ -332,8 +342,11 @@ impl ChatView {
             let id = self.agents.given;
             self.agents.given += 1;
             let began = Instant::now();
+            let job = self.agents.job;
             let run = Run {
                 id,
+                job,
+                folded: false,
                 task: task.into(),
                 watch: Watched::default(),
                 done: None,
@@ -345,13 +358,14 @@ impl ChatView {
             let (context, task) = (context.clone(), run.task.clone());
             // The newest batch is on top, its tasks in the order written.
             self.agents.runs.insert(at, run);
-            let work = apart(move || agent::run(&config, &context, &task), cx);
+            let work = apart(move || agent::run(&config, &context, job, &task), cx);
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let done = Some((began.elapsed(), result));
                 let _ = this.update(cx, |view, cx| {
                     for run in view.agents.runs.iter_mut().filter(|run| run.id == id) {
                         run.done = done.clone();
+                        run.folded = true;
                     }
                     cx.notify();
                 });
@@ -672,11 +686,31 @@ impl ChatView {
         } else {
             "Start a model above, or load one for the chat, to give work."
         };
+        let jobs = widgets::segmented(theme).children(Job::ALL.map(|job| {
+            widgets::segment(
+                format!("job-{}", job.id()),
+                job.icon(),
+                job.label(),
+                self.agents.job == job,
+                theme,
+                cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
+                    view.agents.job = job;
+                    cx.notify();
+                }),
+            )
+        }));
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().font_weight(FontWeight::BOLD).child("Give work"))
+            .child(div().font_weight(FontWeight::BOLD).child("Give work to"))
+            .child(div().flex().child(jobs))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted)
+                    .child(self.agents.job.about()),
+            )
             .child(self.agents.tasks.clone())
             .child(
                 div()
@@ -741,50 +775,71 @@ impl ChatView {
         };
         let added = text.clone();
         let failed = result.is_err();
-        part.child(
-            div()
-                .debug_selector(move || {
-                    format!("run-{id}-{}", if failed { "failed" } else { "done" })
-                })
-                .px_3()
-                .text_sm()
-                .when(failed, |this| this.text_color(theme.danger))
-                .child(reply(ANSWERS + id, &text, theme, None)),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(theme.muted)
-                        .child(about),
-                )
-                .child(copy_button(format!("run-copy-{id}"), text, theme))
-                .child(widgets::icon_button(
-                    format!("run-add-{id}"),
-                    "continue",
-                    "Add to message",
-                    theme,
-                    cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
-                        view.quote_text(&added, cx)
-                    }),
-                ))
-                .child(widgets::icon_button(
-                    format!("run-remove-{id}"),
-                    "trash",
-                    "Remove",
-                    theme,
-                    cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
-                        view.agents.runs.retain(|run| run.id != id);
-                        cx.notify();
-                    }),
-                )),
-        )
+        let steps = run.watch.0.steps();
+        let folded = run.folded;
+        let head = format!(
+            "{} · {} {}",
+            run.job.label(),
+            counted(steps.iter().filter(|s| !s.heads).count()),
+            if folded { "▸" } else { "▾" }
+        );
+        let fold = widgets::activity(run.job.icon(), head, false, theme)
+            .id(format!("run-steps-{id}"))
+            .debug_selector(move || format!("run-steps-{id}"))
+            .px_3()
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
+                for run in view.agents.runs.iter_mut().filter(|run| run.id == id) {
+                    run.folded = !run.folded;
+                }
+                cx.notify();
+            }));
+        part.child(fold)
+            .children((!folded).then(|| steps_part(&run.watch.0, &format!("run-{id}"), theme)))
+            .child(
+                div()
+                    .debug_selector(move || {
+                        format!("run-{id}-{}", if failed { "failed" } else { "done" })
+                    })
+                    .px_3()
+                    .text_sm()
+                    .when(failed, |this| this.text_color(theme.danger))
+                    .child(reply(ANSWERS + id, &text, theme, None)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .child(about),
+                    )
+                    .child(copy_button(format!("run-copy-{id}"), text, theme))
+                    .child(widgets::icon_button(
+                        format!("run-add-{id}"),
+                        "continue",
+                        "Add to message",
+                        theme,
+                        cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
+                            view.quote_text(&added, cx)
+                        }),
+                    ))
+                    .child(widgets::icon_button(
+                        format!("run-remove-{id}"),
+                        "trash",
+                        "Remove",
+                        theme,
+                        cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
+                            view.agents.runs.retain(|run| run.id != id);
+                            cx.notify();
+                        }),
+                    )),
+            )
     }
 
     /// A working agent, live. `key` tells its buttons from those of others.
@@ -843,27 +898,57 @@ impl ChatView {
                 )
         });
         let stopped = watch.clone();
-        let line = |text: String| div().px_2().text_xs().text_color(theme.muted).child(text);
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(line(place(watch)).text_color(theme.accent))
-            .children(watch.last(STEPS).into_iter().map(line))
+            .child(steps_part(watch, key, theme))
             .children(question)
-            .child(div().flex().justify_end().child(widgets::button(
-                format!("helper-stop-{key}"),
-                None,
-                "Stop",
-                Kind::Plain,
-                false,
-                theme,
-                cx.listener(move |_, _: &gpui::ClickEvent, _w, cx| {
-                    stopped.stop();
-                    cx.notify();
-                }),
-            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(theme.accent)
+                            .child(place(watch)),
+                    )
+                    .child(widgets::button(
+                        format!("helper-stop-{key}"),
+                        None,
+                        "Stop",
+                        Kind::Plain,
+                        false,
+                        theme,
+                        cx.listener(move |_, _: &gpui::ClickEvent, _w, cx| {
+                            stopped.stop();
+                            cx.notify();
+                        }),
+                    )),
+            )
     }
+}
+
+/// What an agent did and is doing, a line each.
+pub(super) fn steps_part(watch: &Watch, key: &str, theme: &Theme) -> gpui::Div {
+    let steps = watch.steps().into_iter().enumerate().map(|(n, step)| {
+        let live = step.took.is_none();
+        // An agent's own time is that of the steps under it.
+        let time = step.took.filter(|t| !step.heads && t.as_secs() > 0);
+        widgets::activity(step.icon, step.text, step.heads, theme)
+            .debug_selector({
+                let key = key.to_string();
+                move || format!("step-{key}-{n}")
+            })
+            .when(!step.heads, |this| this.pl_6())
+            .children(time.map(|t| div().text_xs().text_color(theme.muted).child(took(t))))
+            .children(live.then(|| widgets::spinner(format!("step-live-{key}-{n}"), theme)))
+    });
+    div().flex().flex_col().gap_1p5().px_3().children(steps)
 }
 
 /// States a test cannot reach without a slow start or a real answer.
@@ -892,6 +977,8 @@ impl Agents {
     pub(super) fn pretend_run(&mut self, task: &str) -> Watch {
         let run = Run {
             id: 0,
+            job: Job::default(),
+            folded: false,
             task: task.into(),
             watch: Watched::default(),
             done: None,
@@ -916,6 +1003,7 @@ mod tests {
         assert_eq!(place(&watch), "NPU · 53 tok/s");
         watch.stop();
         assert_eq!(place(&watch), "stopping…");
+        assert_eq!([1, 2].map(counted), ["1 step", "2 steps"]);
         assert_eq!(took(Duration::from_secs(59)), "59 s");
         assert_eq!(took(Duration::from_secs(125)), "2 min 5 s");
     }

@@ -171,6 +171,12 @@ const ICONS: &[(&str, &str)] = &[
         "fork",
         r#"<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v1a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-1M12 12.5v3"/>"#,
     ),
+    (
+        "search",
+        r#"<circle cx="11" cy="11" r="7"/><path d="M16 16l5 5"/>"#,
+    ),
+    ("check", r#"<path d="M5 13l5 5L20 7"/>"#),
+    ("ring", r#"<path d="M12 3a9 9 0 1 0 9 9"/>"#),
     ("send", r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#),
 ];
 
@@ -327,6 +333,30 @@ pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
         .size(px(size))
         .flex_none()
         .text_color(color)
+}
+
+/// Turns for as long as something is under way.
+pub fn spinner(id: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
+    use gpui::{Animation, AnimationExt, Transformation, percentage};
+    icon("ring", 13., theme.accent).with_animation(
+        gpui::ElementId::Name(id.into()),
+        Animation::new(std::time::Duration::from_secs(1)).repeat(),
+        |this, delta| this.with_transformation(Transformation::rotate(percentage(delta))),
+    )
+}
+
+/// One line of what a model does or did.
+pub fn activity(icon_name: &'static str, text: String, strong: bool, theme: &Theme) -> Div {
+    let ink = if strong { theme.fg } else { theme.muted };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .text_color(ink)
+        .when(strong, |this| this.font_weight(FontWeight::MEDIUM))
+        .child(icon(icon_name, 15., ink))
+        .child(div().flex_1().min_w_0().truncate().child(text))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

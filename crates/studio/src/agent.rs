@@ -5,6 +5,8 @@
 
 use lmkit_core::openai::{Extras, HistoryMsg, Role, ToolCall, chat_stream_with_history};
 
+use std::time::{Duration, Instant};
+
 use crate::engine::Backend;
 use crate::lanes::{Pool, Seat};
 use crate::tools::{self, Context, Enabled};
@@ -15,11 +17,116 @@ type Question = (ToolCall, std::sync::mpsc::Sender<bool>);
 /// An accelerator, and the speed last reached there in tokens a second.
 type Place = (Backend, Option<f64>);
 
+/// What an agent is for: how it is told to work, which tools it gets and
+/// which accelerator it would rather have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Job {
+    Scout,
+    /// May use every tool that is on.
+    #[default]
+    Builder,
+    Reviewer,
+    /// All three on one task: the scout's facts go to the builder, whose work
+    /// the reviewer checks and can send back once.
+    Team,
+}
+
+impl Job {
+    pub const ALL: [Job; 4] = [Job::Scout, Job::Builder, Job::Reviewer, Job::Team];
+
+    /// The name the model gives; anything else is a builder.
+    pub fn named(name: &str) -> Self {
+        let same = |job: &Job| job.id() == name;
+        Self::ALL.into_iter().find(same).unwrap_or_default()
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Job::Scout => "scout",
+            Job::Builder => "builder",
+            Job::Reviewer => "reviewer",
+            Job::Team => "team",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Job::Scout => "Scout",
+            Job::Builder => "Builder",
+            Job::Reviewer => "Reviewer",
+            Job::Team => "Team",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Job::Scout => "search",
+            Job::Builder => "pencil",
+            Job::Reviewer => "check",
+            Job::Team => "fork",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Job::Scout => "Finds facts in files, commands and the web. NPU first.",
+            Job::Builder => "Does the work, with every tool that is on. GPU first.",
+            Job::Reviewer => "Checks work and says what is wrong. CPU first.",
+            Job::Team => "Scout, then Builder, then Reviewer, who can send it back once.",
+        }
+    }
+
+    fn system(self) -> &'static str {
+        match self {
+            Job::Scout => {
+                "You are a scout for another assistant. Find the facts the task needs with the \
+                 tools. Change nothing. Reply with the facts found and where they are, and \
+                 nothing else."
+            }
+            Job::Reviewer => {
+                "You are a reviewer for another assistant. Check the work against the task, with \
+                 the tools when you need them. Change nothing. Reply with one line: OK: and why \
+                 it is right, or FIX: and what is wrong."
+            }
+            Job::Builder | Job::Team => {
+                "You help another assistant with one task. Use the tools when you need them, \
+                 then reply with the result and nothing else."
+            }
+        }
+    }
+
+    /// Whether it may use tool `name`.
+    fn may(self, name: &str) -> bool {
+        name != "write_file" || matches!(self, Job::Builder | Job::Team)
+    }
+
+    /// The accelerators, the one it would rather have first.
+    fn order(self) -> [Backend; 3] {
+        match self {
+            Job::Scout => [Backend::Npu, Backend::Cpu, Backend::Gpu],
+            Job::Builder | Job::Team => [Backend::Gpu, Backend::Npu, Backend::Cpu],
+            Job::Reviewer => [Backend::Cpu, Backend::Npu, Backend::Gpu],
+        }
+    }
+}
+
+/// One thing an agent did or is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub icon: &'static str,
+    pub text: String,
+    /// An agent takes over: the steps after it are its own.
+    pub heads: bool,
+    pub began: Instant,
+    /// How long it took, once it has ended.
+    pub took: Option<Duration>,
+}
+
 /// What a helper has done so far, and the way to stop it; shared with the
 /// card that shows it.
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
-    steps: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    steps: std::sync::Arc<std::sync::Mutex<Vec<Step>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A call waiting for the user's yes or no, and where to send it.
     asking: std::sync::Arc<std::sync::Mutex<Option<Question>>>,
@@ -66,14 +173,49 @@ impl Watch {
         *self.at.lock().unwrap() = Some((backend, speed));
     }
 
-    pub fn log(&self, step: String) {
-        self.steps.lock().unwrap().push(step);
+    /// Begin a step, which ends the one before.
+    pub fn log(&self, icon: &'static str, text: impl Into<String>) {
+        self.begin(icon, text.into(), false);
     }
 
-    /// The latest `n` steps, oldest first.
-    pub fn last(&self, n: usize) -> Vec<String> {
+    fn begin(&self, icon: &'static str, text: String, heads: bool) {
+        self.rest();
+        self.steps.lock().unwrap().push(Step {
+            icon,
+            text,
+            heads,
+            began: Instant::now(),
+            took: None,
+        });
+    }
+
+    /// Say more of the step under way.
+    fn amend(&self, change: impl FnOnce(&str) -> String) {
+        if let Some(step) = self.steps.lock().unwrap().last_mut() {
+            step.text = change(&step.text);
+        }
+    }
+
+    /// The step under way is over.
+    fn rest(&self) {
+        if let Some(step) = self.steps.lock().unwrap().last_mut() {
+            step.took.get_or_insert(step.began.elapsed());
+        }
+    }
+
+    /// What it did and is doing, oldest first.
+    pub fn steps(&self) -> Vec<Step> {
+        self.steps.lock().unwrap().clone()
+    }
+
+    /// From its first step to now, or to the end of its last one.
+    pub fn time(&self) -> Option<Duration> {
         let steps = self.steps.lock().unwrap();
-        steps[steps.len().saturating_sub(n)..].to_vec()
+        let (first, last) = steps.first().zip(steps.last())?;
+        let end = last
+            .took
+            .map_or_else(Instant::now, |took| last.began + took);
+        Some(end.duration_since(first.began))
     }
 
     /// Wait for the user to allow `call`; a stop counts as no.
@@ -89,6 +231,12 @@ impl Watch {
         };
         self.asking.lock().unwrap().take();
         said
+    }
+
+    /// End the step under way as if it had taken `took`.
+    #[cfg(all(test, unix))]
+    pub fn rest_for_test(&self, took: Duration) {
+        self.steps.lock().unwrap().last_mut().unwrap().took = Some(took);
     }
 
     #[cfg(test)]
@@ -127,8 +275,12 @@ impl Watch {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub watch: Watch,
-    /// The models it may work on, best first; it takes the first free one.
+    /// The models it may work on; it takes the first free one, in the order
+    /// its job prefers.
     pub seats: Vec<Seat>,
+    /// The accelerator of the chat's own model, taken last so that its warm
+    /// cache is kept while there is another.
+    pub chat: Option<Backend>,
     pub pool: Pool,
     /// The context window set for a spec, in tokens; else [`WINDOW`].
     pub windows: std::collections::HashMap<String, u64>,
@@ -141,20 +293,27 @@ pub const TOOL: &str = "run_agent";
 const ROUNDS: usize = 6;
 /// Characters to a token, low on purpose so the window is not overrun.
 const CHARS_PER_TOKEN: usize = 3;
-const SYSTEM: &str = "You help another assistant with one task. Use the tools when you need \
-them, then reply with the facts found and nothing else.";
+/// Characters of an agent's answer handed to the next one of a team.
+const HANDED: usize = 2000;
+/// Characters shown of a step.
+pub(crate) const SHOWN: usize = 90;
 
 /// What the model writes, and when it began.
-#[derive(Default)]
-struct Written {
+struct Written<'a> {
     text: Vec<u8>,
-    began: Option<std::time::Instant>,
+    began: Option<Instant>,
+    /// Shows it as it comes.
+    watch: &'a Watch,
 }
 
-impl std::io::Write for Written {
+impl std::io::Write for Written<'_> {
     fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
-        self.began.get_or_insert_with(std::time::Instant::now);
+        self.began.get_or_insert_with(Instant::now);
         self.text.extend_from_slice(piece);
+        let text = String::from_utf8_lossy(&self.text);
+        if let Some(line) = text.lines().rfind(|line| !line.trim().is_empty()) {
+            self.watch.amend(|_| cut(line.trim(), SHOWN));
+        }
         Ok(piece.len())
     }
 
@@ -164,18 +323,70 @@ impl std::io::Write for Written {
 }
 
 /// Run `task` to the end and give back its answer.
-pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, String> {
+pub fn run(config: &Config, context: &Context, job: Job, task: &str) -> Result<String, String> {
+    let result = match job {
+        Job::Team => team(config, context, task),
+        _ => work(config, context, job, task),
+    };
+    config.watch.rest();
+    result
+}
+
+/// The three jobs one after the other. Each gives its model back when done, so
+/// several tasks go through like an assembly line, every accelerator busy.
+fn team(config: &Config, context: &Context, task: &str) -> Result<String, String> {
+    let facts = work(config, context, Job::Scout, task)?;
+    let facts = cut(&facts, HANDED);
+    let build = format!("{task}\n\nFacts already found:\n{facts}");
+    let check = |made: &str| {
+        let made = cut(made, HANDED);
+        let review = format!("The task was:\n{task}\n\nThe work to check:\n{made}");
+        work(config, context, Job::Reviewer, &review)
+    };
+    let mut made = work(config, context, Job::Builder, &build)?;
+    let mut said = check(&made)?;
+    if objects(&said) {
+        let again = format!(
+            "{build}\n\nYour first answer:\n{}\n\nThe reviewer said:\n{}\n\nDo it again, \
+             corrected.",
+            cut(&made, HANDED),
+            cut(&said, HANDED)
+        );
+        made = work(config, context, Job::Builder, &again)?;
+        said = check(&made)?;
+    }
+    Ok(format!("{made}\n\n**Review:** {said}"))
+}
+
+/// Whether a review asks for a correction.
+fn objects(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.replace('*', "").trim().starts_with("FIX:"))
+}
+
+/// One agent, one model, one task.
+fn work(config: &Config, context: &Context, job: Job, task: &str) -> Result<String, String> {
     let mut inner = context.clone();
-    let claim = config
-        .pool
-        .claim(&config.seats, || config.watch.stopped())
-        .ok_or(if config.watch.stopped() {
-            "stopped by the user"
-        } else {
-            "no model to ask"
-        })?;
+    let mut seats = config.seats.clone();
+    let order = job.order();
+    seats.sort_by_key(|seat| {
+        let chat = Some(seat.backend) == config.chat;
+        (chat, order.iter().position(|b| *b == seat.backend))
+    });
+    *config.watch.at.lock().unwrap() = None;
+    let claim =
+        config
+            .pool
+            .claim(&seats, || config.watch.stopped())
+            .ok_or(if config.watch.stopped() {
+                "stopped by the user"
+            } else {
+                "no model to ask"
+            })?;
     let seat = &claim.seat;
     config.watch.sits(seat.backend, None);
+    let who = format!("{} on the {}", job.label(), seat.backend.label());
+    config.watch.begin(job.icon(), who, true);
     let tokens = config.windows.get(&seat.spec).copied().unwrap_or(WINDOW);
     let window = tokens as usize * CHARS_PER_TOKEN;
     let mut history = vec![message(Role::User, task)];
@@ -186,12 +397,10 @@ pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, Str
             return Err("stopped by the user".into());
         }
         let used: usize = history.iter().map(|m| m.content.len()).sum();
-        config.watch.log(format!(
-            "round {} · {} / {} tokens",
-            round + 1,
-            used / CHARS_PER_TOKEN,
-            tokens
-        ));
+        let full = (used * 100 / window.max(1)).min(100);
+        config
+            .watch
+            .log("brain", format!("Thinking · window {full}% full"));
         early = early || used * 5 > window * 4;
         // The last round, or a full window, has no tools: it must answer.
         let last = early || round >= ROUNDS;
@@ -201,18 +410,24 @@ pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, Str
             tools: if last {
                 Vec::new()
             } else {
-                tools::builtin(&inner.enabled)
+                let mut offered = tools::builtin(&inner.enabled);
+                offered.retain(|t| t["function"]["name"].as_str().is_some_and(|n| job.may(n)));
+                offered
             },
             ..Extras::default()
         };
-        let mut written = Written::default();
+        let mut written = Written {
+            text: Vec::new(),
+            began: None,
+            watch: &config.watch,
+        };
         let reply = chat_stream_with_history(
             &seat.host,
             seat.port,
             &seat.spec,
             &history,
             "",
-            Some(SYSTEM),
+            Some(job.system()),
             None,
             &extras,
             &mut written,
@@ -239,19 +454,24 @@ pub fn run(config: &Config, context: &Context, task: &str) -> Result<String, Str
         });
         for call in &reply.calls {
             inner.enabled = config.watch.rules(&context.enabled);
-            let unasked = tools::runs_unasked(call, &inner.enabled, inner.plain_read(call));
-            if !unasked {
-                config.watch.log(format!("asks to run {}", call.name));
-            }
+            let (icon, text) = tools::phrase(call);
+            config.watch.log(icon, text);
             // Same rules as the chat: what it would ask about, the helper asks.
-            let allowed = unasked || config.watch.ask(call);
-            let verb = if allowed { "ran" } else { "was refused" };
-            config.watch.log(format!("{} {verb}", call.name));
-            let result = if allowed {
-                inner.run(call).unwrap_or_else(|e| format!("Error: {e}"))
-            } else {
-                "Error: the user did not allow this. Do without it.".into()
+            let allowed = || {
+                tools::runs_unasked(call, &inner.enabled, inner.plain_read(call))
+                    || config.watch.ask(call)
             };
+            let result = if !job.may(&call.name) {
+                Err(format!("a {} does not use {}", job.id(), call.name))
+            } else if allowed() {
+                inner.run(call)
+            } else {
+                Err("the user did not allow this. Do without it.".into())
+            };
+            let result = result.unwrap_or_else(|e| {
+                config.watch.amend(|text| format!("{text} (failed: {e})"));
+                format!("Error: {e}")
+            });
             history.push(HistoryMsg {
                 tool_call_id: Some(call.id.clone()),
                 ..message(Role::Tool, &result)
@@ -272,7 +492,7 @@ fn message(role: Role, content: &str) -> HistoryMsg {
 }
 
 /// The start of `text`, as much as `chars` characters hold.
-fn cut(text: &str, chars: usize) -> String {
+pub(crate) fn cut(text: &str, chars: usize) -> String {
     match text.char_indices().nth(chars) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
@@ -342,6 +562,7 @@ mod tests {
         Config {
             watch: Watch::default(),
             seats: vec![seat(Backend::Gpu, port)],
+            chat: None,
             pool: Pool::default(),
             windows: [("m".to_string(), window)].into(),
         }
@@ -376,7 +597,13 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
         let (port, seen) = serve(vec![ASKS_FOR_A_FILE, ANSWERS]);
         let context = context(dir.path(), tools::Approval::Reads);
-        let answer = run(&config(port, 8192), &context, "what is in a.txt").unwrap();
+        let answer = run(
+            &config(port, 8192),
+            &context,
+            Job::Builder,
+            "what is in a.txt",
+        )
+        .unwrap();
         assert_eq!(answer, "it says hello");
         let first = seen.lock().unwrap()[0].replace([' ', '\n'], "");
         assert!(first.contains(r#""reasoning_effort":"none""#), "{first}");
@@ -408,7 +635,7 @@ mod tests {
             let context = context(dir.path(), tools::Approval::Ask);
             let config = config(port, 8192);
             let user = answering(&config.watch, yes);
-            run(&config, &context, "read it").unwrap();
+            run(&config, &context, Job::Builder, "read it").unwrap();
             user.join().unwrap();
             let second = seen.lock().unwrap()[1].clone();
             assert_eq!(second.contains("hello"), ran, "{second}");
@@ -429,7 +656,7 @@ mod tests {
         let config = config(port, 8192);
         // Off inside a helper, so it asks; even a yes finds no one to hand to.
         let user = answering(&config.watch, true);
-        let answer = run(&config, &context, "x").unwrap();
+        let answer = run(&config, &context, Job::Builder, "x").unwrap();
         user.join().unwrap();
         assert_eq!(answer, "it says hello");
         // The second request is the helper's own, not one of a helper's helper.
@@ -460,7 +687,8 @@ mod tests {
         };
         assert_eq!(first.watch.at(), None);
         std::thread::scope(|scope| {
-            let runs = [&first, &second].map(|c| scope.spawn(|| run(c, &context, "x")));
+            let runs =
+                [&first, &second].map(|c| scope.spawn(|| run(c, &context, Job::Builder, "x")));
             // Each waits for its own answer: both are under way at once.
             for c in [&first, &second] {
                 while c.watch.pending().is_none() {}
@@ -490,7 +718,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let context = context(dir.path(), tools::Approval::Ask);
         let config = config(serve(vec![CUT]).0, 8192);
-        let error = run(&config, &context, "x").unwrap_err();
+        let error = run(&config, &context, Job::Builder, "x").unwrap_err();
         assert_eq!(error, "the GPU model was stopped");
         assert!(!config.pool.busy(Backend::Gpu));
     }
@@ -505,14 +733,122 @@ mod tests {
             ..context.enabled.clone()
         });
         let user = answering(&config.watch, false);
-        run(&config, &context, "read it").unwrap();
+        run(&config, &context, Job::Builder, "read it").unwrap();
         user.join().unwrap();
-        assert!(
-            config
-                .watch
-                .last(9)
-                .contains(&"read_file was refused".into())
+        let steps = config.watch.steps();
+        assert!(steps[2].text.contains("did not allow"), "{steps:?}");
+    }
+
+    /// A reply that says `text`.
+    fn says(text: &str) -> &'static str {
+        let piece = serde_json::json!({"choices": [{"delta": {"content": text}}]});
+        Box::leak(format!("data: {piece}\n\ndata: [DONE]\n\n").into_boxed_str())
+    }
+
+    #[test]
+    fn a_team_hands_the_work_on_and_the_reviewer_sends_it_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path(), tools::Approval::Ask);
+        let replies = [
+            "a fact",
+            "draft",
+            "**FIX:** too short",
+            "longer",
+            "FIX: still",
+        ];
+        let (port, seen) = serve(replies.map(says).to_vec());
+        let team = config(port, 8192);
+        let answer = run(&team, &context, Job::Team, "write a poem").unwrap();
+        assert_eq!(answer, "longer\n\n**Review:** FIX: still");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5, "sent back only once");
+        for (request, has) in
+            seen.iter()
+                .zip(["You are a scout", "a fact", "draft", "too short", "longer"])
+        {
+            assert!(request.contains(has), "{has}: {request}");
+            assert!(request.contains("write a poem"));
+        }
+        let heads = team.watch.steps().into_iter().filter(|s| s.heads);
+        let heads: Vec<String> = heads.map(|s| s.text).collect();
+        assert_eq!(heads[2], "Reviewer on the GPU");
+        assert_eq!(heads.len(), 5);
+
+        // A review that finds nothing wrong ends it.
+        let (port, seen) = serve(["a fact", "done", "OK: it is right"].map(says).to_vec());
+        let answer = run(&config(port, 8192), &context, Job::Team, "x").unwrap();
+        assert_eq!(answer, "done\n\n**Review:** OK: it is right");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert!(!objects("Fixed the typo") && !objects("OK: no FIX: needed"));
+    }
+
+    #[test]
+    fn each_job_takes_the_accelerator_it_prefers_and_the_chat_s_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path(), tools::Approval::Ask);
+        for (job, chat, at) in [
+            (Job::Scout, None, Backend::Npu),
+            (Job::Builder, None, Backend::Gpu),
+            (Job::Reviewer, None, Backend::Cpu),
+            (Job::Builder, Some(Backend::Gpu), Backend::Npu),
+        ] {
+            let (port, _) = serve(vec![ANSWERS]);
+            let config = Config {
+                seats: Backend::AUTO.map(|b| seat(b, port)).to_vec(),
+                chat,
+                ..config(port, 8192)
+            };
+            run(&config, &context, job, "x").unwrap();
+            assert_eq!(config.watch.at().unwrap().0, at, "{job:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_builder_writes_files() {
+        const WRITES: &str = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\"path\":\"b.txt\",\"content\":\"x\"}"}}]}}]}"#,
+            "\n\ndata: [DONE]\n\n"
         );
+        let dir = tempfile::tempdir().unwrap();
+        let context = context(dir.path(), tools::Approval::Full);
+        for (job, wrote) in [
+            (Job::Scout, false),
+            (Job::Reviewer, false),
+            (Job::Builder, true),
+        ] {
+            let (port, seen) = serve(vec![WRITES, ANSWERS]);
+            run(&config(port, 8192), &context, job, "x").unwrap();
+            assert_eq!(dir.path().join("b.txt").exists(), wrote, "{job:?}");
+            let offered = seen.lock().unwrap()[0].contains("write_file");
+            assert_eq!(offered, wrote, "{job:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_shows_the_last_line_written_once_there_is_one() {
+        let watch = Watch::default();
+        let mut written = Written {
+            text: Vec::new(),
+            began: None,
+            watch: &watch,
+        };
+        written.write_all(b"nowhere to show it").unwrap();
+        assert!(watch.steps().is_empty());
+        written.text.clear();
+        watch.log("brain", "Thinking");
+        for (piece, shown) in [("\n", "Thinking"), ("one\n", "one"), ("two", "two")] {
+            written.write_all(piece.as_bytes()).unwrap();
+            assert_eq!(watch.steps()[0].text, shown);
+        }
+    }
+
+    #[test]
+    fn a_job_is_known_by_its_name() {
+        for job in Job::ALL {
+            assert_eq!(Job::named(job.id()), job);
+            assert!(!job.label().is_empty() && !job.about().is_empty());
+        }
+        assert_eq!(Job::named("poet"), Job::Builder);
     }
 
     #[test]
@@ -532,7 +868,10 @@ mod tests {
             ..config(1, 8192)
         };
         let context = context(dir.path(), tools::Approval::Ask);
-        assert_eq!(run(&config, &context, "x").unwrap_err(), "no model to ask");
+        assert_eq!(
+            run(&config, &context, Job::Builder, "x").unwrap_err(),
+            "no model to ask"
+        );
     }
 
     #[test]
@@ -552,7 +891,7 @@ mod tests {
         // 5 tokens are 15 characters: 12 still fit, 13 do not.
         for (task, early) in [("twelve chars", false), ("thirteen char", true)] {
             let (port, seen) = serve(vec![ANSWERS]);
-            let answer = run(&config(port, 5), &context, task).unwrap();
+            let answer = run(&config(port, 5), &context, Job::Builder, task).unwrap();
             assert_eq!(answer.starts_with("[stopped early"), early, "{answer}");
             assert!(answer.ends_with("it …"), "{answer}");
             assert_eq!(seen.lock().unwrap()[0].contains(r#""tools""#), !early);
@@ -587,7 +926,7 @@ mod tests {
             while watch.pending().is_none() {}
             watch.stop();
         });
-        let error = run(&config, &context, "read it").unwrap_err();
+        let error = run(&config, &context, Job::Builder, "read it").unwrap_err();
         user.join().unwrap();
         assert_eq!(error, "stopped by the user");
         assert_eq!(seen.lock().unwrap().len(), 1, "nothing more is asked");
@@ -599,12 +938,12 @@ mod tests {
         // The file asked for is not there.
         let (port, seen) = serve(vec![ASKS_FOR_A_FILE, ANSWERS]);
         let context = context(dir.path(), tools::Approval::Auto);
-        run(&config(port, 8192), &context, "read it").unwrap();
+        run(&config(port, 8192), &context, Job::Builder, "read it").unwrap();
         assert!(seen.lock().unwrap()[1].contains("Error:"));
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();
         drop(closed);
-        assert!(run(&config(port, 8192), &context, "x").is_err());
+        assert!(run(&config(port, 8192), &context, Job::Builder, "x").is_err());
     }
 
     #[test]
@@ -613,7 +952,13 @@ mod tests {
         // A window of 4 tokens is full at once: the first round must answer.
         let (port, seen) = serve(vec![ANSWERS]);
         let context = context(dir.path(), tools::Approval::Reads);
-        let answer = run(&config(port, 4), &context, "a long enough task to fill it").unwrap();
+        let answer = run(
+            &config(port, 4),
+            &context,
+            Job::Builder,
+            "a long enough task to fill it",
+        )
+        .unwrap();
         assert!(answer.starts_with("[stopped early"), "{answer}");
         assert!(!seen.lock().unwrap()[0].contains(r#""tools""#));
     }
@@ -625,14 +970,26 @@ mod tests {
         let (port, _) = serve(vec![ASKS_FOR_A_FILE, ANSWERS]);
         let context = context(dir.path(), tools::Approval::Reads);
         let config = config(port, 8192);
-        run(&config, &context, "read it").unwrap();
-        let steps = config.watch.last(10);
-        assert_eq!(steps[0], "round 1 · 2 / 8192 tokens");
-        assert_eq!(steps[1], "read_file ran");
-        assert!(steps[2].starts_with("round 2"), "{steps:?}");
+        run(&config, &context, Job::Builder, "read it").unwrap();
+        let steps = config.watch.steps();
+        let said: Vec<&str> = steps.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            said,
+            [
+                "Builder on the GPU",
+                "Thinking · window 0% full",
+                "Read a.txt",
+                // What it writes takes the place of "Thinking".
+                "it says hello",
+            ]
+        );
+        assert!(steps[0].heads && !steps[1].heads);
+        assert!(steps.iter().all(|s| s.took.is_some()), "{steps:?}");
+        assert!(config.watch.time().unwrap() >= steps[3].took.unwrap());
+        assert_eq!(Watch::default().time(), None);
         config.watch.stop();
         assert_eq!(
-            run(&config, &context, "x").unwrap_err(),
+            run(&config, &context, Job::Builder, "x").unwrap_err(),
             "stopped by the user"
         );
     }

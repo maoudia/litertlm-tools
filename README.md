@@ -218,10 +218,11 @@ keeps the command layer over `lmkit-core` and renders:
   with the system's voice (`say` on macOS, `spd-say` on Linux), or with your own:
   put a program and its arguments on one line in `voice-command` in the state
   folder and it reads the text on standard input. A thinking level menu
-  (Off, Budget, Full) sits on the chat bar, and a model's reasoning unfolds
-  under "Thought for N tokens". Tool calls take
-  one line each; a click shows the arguments and result, or the pages a search
-  found, in the side panel. **Search**, **Tools** (files and shell), **MCP**
+  (Off, Budget, Full) sits on the chat bar, and a model's reasoning shows live
+  and unfolds under "Thought for N tokens". Under each question that takes
+  steps, "Working for 12 s" counts the time and folds the steps away. Tool calls
+  take one line each, in plain words; a click shows the arguments and result, or
+  the pages a search found, in the side panel. **Search**, **Tools** (files and shell), **MCP**
   and **Skills** are on the chat bar; attachments and presets are behind **+**.
   **Agents** (in Tools) lets the model hand big tasks to agents. Each works in
   a window of its own and returns a short answer, and several can work at the
@@ -283,10 +284,23 @@ button beside the context meter shows which ones are running and opens the tab.
    Each one runs as a `litert-lm` server of its own (a lane), which only this
    computer can reach. It keeps its model in memory until you press **Stop**,
    and stays on when the app closes.
-2. Write one task per line (`Shift+Enter` adds a line) and press **Run**. Each
-   line goes to its own agent. Tasks beyond the number of models wait their turn.
+2. Pick who does the work (below), write one task per line (`Shift+Enter` adds a
+   line) and press **Run**. Each line goes to its own agent. Tasks beyond the number of models wait their turn.
 3. Read, copy or add an answer to your message. Answers stay until you remove
    them or close the window.
+
+| Agent | What it does | Tools | First choice |
+| --- | --- | --- | --- |
+| Scout | finds facts | all but writing files | NPU |
+| Builder (default) | does the work | all that are on | GPU |
+| Reviewer | checks work, answers `OK:` or `FIX:` | all but writing files | CPU |
+| Team | Scout, then Builder, then Reviewer, who can send it back once | as above | as above |
+
+An agent takes the next free accelerator when its first choice is busy, and the
+chat's own model last. Give a Team several tasks and they go through like an
+assembly line, with every accelerator at work. A Scout or a Reviewer may still
+run commands, under the same approval rules as the chat. The chat model can pick
+the kind of agent too.
 
 There is at most one model per accelerator: when the chat moves to one that
 runs a lane, that lane stops.

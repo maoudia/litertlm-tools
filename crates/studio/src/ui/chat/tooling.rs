@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui::{Context, FontWeight, SharedString, div, prelude::*};
+use gpui::{Context, SharedString, div, prelude::*};
 use lmkit_core::openai::ToolCall;
 use serde_json::Value;
 
@@ -97,29 +97,6 @@ fn covers(name: &str) -> &'static str {
 /// How a chat-bar switch looks with `n` things on.
 fn lit(n: usize) -> Kind {
     if n == 0 { Kind::Plain } else { Kind::Tinted }
-}
-
-/// The icon of a tool, by name.
-/// What a call is about, in a few words: the first text among its arguments.
-fn subject(arguments: &str) -> String {
-    let first = serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
-        .and_then(|value| {
-            let fields = value.as_object()?;
-            fields.values().find_map(|v| v.as_str().map(str::to_string))
-        });
-    let line = first.unwrap_or(arguments.to_string()).replace('\n', " ");
-    brief(&line, 80)
-}
-
-fn icon_of(name: &str) -> &'static str {
-    match name {
-        "web_search" | "web_fetch" => "globe",
-        "run_command" => "terminal",
-        "read_file" | "write_file" => "folder",
-        "load_skill" => "book",
-        _ => "plug",
-    }
 }
 
 /// What the model is told when the user says no.
@@ -422,6 +399,7 @@ impl ChatView {
         crate::agent::Config {
             watch,
             seats,
+            chat: self.chat_on(cx).map(|(backend, _)| backend),
             pool: self.pool.clone(),
             windows,
         }
@@ -453,6 +431,113 @@ impl ChatView {
             .is_some_and(|m| m.calls.iter().any(|c| c.running))
     }
 
+    /// Whether the newest question is still being worked on.
+    pub(super) fn at_work(&self) -> bool {
+        self.state.busy || self.sending || self.running()
+    }
+
+    /// Stop the clock of the newest question once nothing more comes.
+    pub(super) fn clock_out(&mut self) {
+        if self.at_work() || self.state.unanswered() {
+            return;
+        }
+        for (began, took) in self.work.values_mut() {
+            took.get_or_insert(began.elapsed());
+        }
+    }
+
+    /// Under question `at`: how long the work on it takes, and the way to put
+    /// its steps away. Nothing for a plain answer.
+    pub(super) fn work_line(
+        &self,
+        at: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let after = &self.state.msgs[at + 1..];
+        let end = after.iter().position(|m| m.role == Role::User);
+        let steps: usize = after[..end.unwrap_or(after.len())]
+            .iter()
+            .map(|m| m.calls.len())
+            .sum();
+        let live = end.is_none() && self.at_work();
+        if steps == 0 && !live {
+            return None;
+        }
+        let (began, took) = self.work.get(&at).copied().unzip();
+        let time = if live {
+            began.map(|b| b.elapsed())
+        } else {
+            took.flatten()
+        };
+        let time = time.map(super::agents::took).unwrap_or_default();
+        let counted = super::agents::counted(steps);
+        let text = if live {
+            format!("Working for {time}")
+        } else if end.is_none() && self.state.unanswered() {
+            "Waiting for your OK".into()
+        } else if time.is_empty() {
+            counted
+        } else {
+            format!("Worked for {time} · {counted}")
+        };
+        let word = text.split(' ').next().unwrap_or_default().to_string();
+        let mark = if self.folded.contains(&at) {
+            "▸"
+        } else {
+            "▾"
+        };
+        Some(
+            div()
+                .id(("work", at))
+                .debug_selector(move || format!("work-{at}"))
+                .mt_3()
+                .pb_2()
+                .w_full()
+                .flex()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_sm()
+                .text_color(theme.muted)
+                .cursor_pointer()
+                .children(widgets::mark(true, format!("work-{at}-{word}")))
+                .child(text)
+                .child(mark)
+                .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
+                    if !view.folded.remove(&at) {
+                        view.folded.insert(at);
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Whether reply `at` is a step of work that was put away. The last reply
+    /// of an exchange always shows: it has the answer, or a question.
+    pub(super) fn put_away(&self, at: usize) -> bool {
+        let msgs = &self.state.msgs;
+        let asked = msgs[..at].iter().rposition(|m| m.role == Role::User);
+        let last = msgs.get(at + 1).is_none_or(|m| m.role == Role::User);
+        msgs[at].role == Role::Assistant && !last && asked.is_some_and(|q| self.folded.contains(&q))
+    }
+
+    /// At the end of the chat: what it waits for now.
+    pub(super) fn waits_for(&self) -> Option<String> {
+        let last = self.state.msgs.last()?;
+        let agents = |c: &&Call| c.running && c.call.name == crate::agent::TOOL;
+        match last.calls.iter().filter(agents).count() {
+            0 => {}
+            1 => return Some("Waiting on an agent…".into()),
+            n => return Some(format!("Waiting on {n} agents…")),
+        }
+        // Results are in, and the model has said nothing about them yet.
+        let quiet = last.role == Role::User
+            || (!last.calls.is_empty() && last.calls.iter().all(|c| c.result.is_some()));
+        (quiet && (self.state.busy || self.sending)).then(|| "Thinking…".into())
+    }
+
     /// The user allowed call `id`, or it needs no asking.
     pub(super) fn run_call(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(call) = self
@@ -468,9 +553,7 @@ impl ChatView {
             cx.notify();
             return;
         }
-        if call.name == crate::agent::TOOL {
-            self.follow(cx);
-        }
+        self.follow(cx);
         let hub = self.hub.clone();
         let mut context = self.tool_context();
         if call.name == crate::agent::TOOL {
@@ -509,6 +592,7 @@ impl ChatView {
         call.result = Some(result);
         self.autosave(cx);
         self.advance(cx);
+        self.clock_out();
         cx.notify();
     }
 
@@ -570,6 +654,10 @@ impl ChatView {
                 };
                 let id = c.call.id.clone();
                 let refuse = id.clone();
+                let (icon, phrase) = tools::phrase(&c.call);
+                let agent = c.call.name == crate::agent::TOOL;
+                let watch = self.helpers.get(&c.call.id);
+                let time = watch.and_then(|w| w.0.time()).map(super::agents::took);
                 // Say which machine a shell command would reach.
                 let name = match self.session.as_ref() {
                     Some(session) if c.call.name == super::terminal::TOOL && asking => {
@@ -588,50 +676,59 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(PANEL)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.card)
+                    // A line of the work done, or a card for what waits.
+                    .when(asking, |this| {
+                        this.px_3()
+                            .py_2()
+                            .rounded(PANEL)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.card)
+                    })
                     .child(
-                        div()
-                            .id(format!("call-open-{at}-{i}"))
-                            .debug_selector(move || format!("call-open-{at}-{i}"))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .cursor_pointer()
-                            .child(widgets::icon(icon_of(&c.call.name), 14., theme.muted))
-                            .child(div().font_weight(FontWeight::BOLD).child(name))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.muted)
-                                    .child(subject(&c.call.arguments)),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(move || format!("status-{at}-{i}-{status}"))
-                                    .text_color(if asking { theme.warn } else { theme.muted })
-                                    .child(status),
-                            )
-                            .child(widgets::icon("panel", 14., theme.muted))
-                            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _w, cx| {
-                                view.open_call(at, i, cx)
-                            })),
+                        widgets::activity(
+                            icon,
+                            if asking { name } else { phrase },
+                            asking || agent,
+                            theme,
+                        )
+                        .id(format!("call-open-{at}-{i}"))
+                        .debug_selector(move || format!("call-open-{at}-{i}"))
+                        .cursor_pointer()
+                        .rounded(INNER)
+                        .hover(|s| s.bg(theme.hover))
+                        .children(time.map(|t| div().text_xs().text_color(theme.muted).child(t)))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("status-{at}-{i}-{status}"))
+                                .text_xs()
+                                .text_color(match status {
+                                    "wants to run" => theme.warn,
+                                    "failed" => theme.danger,
+                                    _ => theme.muted,
+                                })
+                                // What went well needs no word, and what
+                                // runs has the spinner.
+                                .children(
+                                    (!["done", "running…"].contains(&status)).then_some(status),
+                                ),
+                        )
+                        .children(
+                            c.running
+                                .then(|| widgets::spinner(format!("call-live-{at}-{i}"), theme)),
+                        )
+                        .on_click(cx.listener(
+                            move |view, _: &gpui::ClickEvent, _w, cx| view.open_call(at, i, cx),
+                        )),
                     )
-                    .children(
-                        self.helpers
-                            .get(&c.call.id)
-                            .filter(|_| c.running)
-                            .map(|watch| {
-                                self.agent_at_work(&watch.0, &format!("{at}-{i}"), theme, cx)
-                            }),
-                    )
+                    .children(watch.map(|watch| {
+                        let key = format!("{at}-{i}");
+                        if c.running {
+                            self.agent_at_work(&watch.0, &key, theme, cx)
+                        } else {
+                            super::agents::steps_part(&watch.0, &key, theme)
+                        }
+                    }))
                     // Everything that would run is shown before it is allowed.
                     .when(asking, |this| {
                         this.child(
@@ -1135,20 +1232,9 @@ mod tests {
     }
 
     #[test]
-    fn long_arguments_are_cut_and_each_tool_has_its_icon() {
+    fn long_arguments_are_cut_and_what_would_run_is_shown_whole() {
         assert_eq!(brief("abcdef", 3), "abc…");
         assert_eq!(brief("ab", 3), "ab");
-        for (name, icon) in [
-            ("web_search", "globe"),
-            ("run_command", "terminal"),
-            ("read_file", "folder"),
-            ("load_skill", "book"),
-            ("server__tool", "plug"),
-        ] {
-            assert_eq!(icon_of(name), icon, "{name}");
-        }
-        assert_eq!(subject(r#"{"query":"a\nb"}"#), "a b");
-        assert_eq!(subject("{\"n\":1}"), "{\"n\":1}");
         assert_eq!(asked("web_search", r#"{"query":"rust"}"#), "rust");
         assert_eq!(asked("run_command", r#"{"command":"ls -a"}"#), "ls -a");
         assert_eq!(

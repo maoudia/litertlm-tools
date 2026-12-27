@@ -154,6 +154,8 @@ pub struct Extras {
     pub sampling: serde_json::Map<String, Value>,
     /// Definitions of the tools the model may ask for.
     pub tools: Vec<Value>,
+    /// Told each piece of the reasoning as it comes.
+    pub thoughts: Option<std::sync::mpsc::Sender<String>>,
 }
 
 #[derive(Serialize)]
@@ -297,7 +299,7 @@ pub fn chat_stream(
         tools: Vec::new(),
     }))?;
     let mut reader = BufReader::new(response.into_body().into_reader());
-    sse_loop(&mut reader, out).map(|_| ())
+    sse_loop(&mut reader, out, None).map(|_| ())
 }
 
 /// Like `chat_stream`, but resends prior conversation turns so the model
@@ -338,7 +340,7 @@ pub fn chat_stream_with_history(
         tools: extras.tools.clone(),
     }))?;
     let mut reader = BufReader::new(response.into_body().into_reader());
-    sse_loop(&mut reader, out)
+    sse_loop(&mut reader, out, extras.thoughts.as_ref())
 }
 
 /// Send one chat turn, streamed or not, writing the result to `out`.
@@ -377,7 +379,11 @@ fn usage(payload: &str) -> Option<Usage> {
 
 /// Read an SSE stream, writing delta tokens to `out` until `[DONE]` or EOF.
 /// Returns the usage chunk when the server sent one, and the tools asked for.
-fn sse_loop(reader: &mut dyn BufRead, out: &mut dyn Write) -> Result<Reply, String> {
+fn sse_loop(
+    reader: &mut dyn BufRead,
+    out: &mut dyn Write,
+    thoughts: Option<&std::sync::mpsc::Sender<String>>,
+) -> Result<Reply, String> {
     let mut line = String::new();
     let mut reply = Reply::default();
     loop {
@@ -400,7 +406,11 @@ fn sse_loop(reader: &mut dyn BufRead, out: &mut dyn Write) -> Result<Reply, Stri
         }
         reply.usage = usage(payload).or(reply.usage);
         add_calls(payload, &mut reply.calls);
-        reply.thought.extend(delta_thought(payload));
+        if let Some(piece) = delta_thought(payload) {
+            reply.thought.push_str(&piece);
+            // Whoever listened may be gone; the reply still has it all.
+            let _ = thoughts.map(|tx| tx.send(piece));
+        }
         if let Some(text) = delta_content(payload) {
             out.write_all(text.as_bytes())
                 .map_err(|e| format!("failed to write output: {e}"))?;
@@ -567,8 +577,7 @@ mod tests {
             let extras = Extras {
                 parts: Vec::new(),
                 thinking,
-                sampling: Default::default(),
-                tools: Vec::new(),
+                ..Extras::default()
             };
             let mut out = Collector::default();
             chat_stream_with_history(
@@ -657,7 +666,8 @@ mod tests {
 
     #[test]
     fn a_stream_that_is_cut_or_fails_is_not_taken_for_an_answer() {
-        let read = |text: &str| sse_loop(&mut text.as_bytes(), &mut Vec::new());
+        let (tx, heard) = std::sync::mpsc::channel();
+        let read = |text: &str| sse_loop(&mut text.as_bytes(), &mut Vec::new(), Some(&tx));
         let piece = "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n";
         assert!(!read(piece).unwrap().finished);
         assert!(read(&format!("{piece}data: [DONE]\n")).unwrap().finished);
@@ -665,6 +675,12 @@ mod tests {
         assert_eq!(error(r#"{"error":{"message":"too long"}}"#), "too long");
         assert_eq!(error(r#"{"error":"boom"}"#), "boom");
         assert_eq!(error(r#"{"error":{"code":5}}"#), r#"{"code":5}"#);
+        // A listener hears the reasoning; one that left does no harm.
+        let thinks = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"hm\"}}]}\n";
+        assert_eq!(read(thinks).unwrap().thought, "hm");
+        assert_eq!(heard.try_recv().as_deref(), Ok("hm"));
+        drop(heard);
+        assert_eq!(read(thinks).unwrap().thought, "hm");
     }
 
     #[test]
@@ -709,7 +725,7 @@ mod tests {
                       data: [DONE]\n\
                       data: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n";
         let mut out = Vec::new();
-        sse_loop(&mut stream.as_bytes(), &mut out).unwrap();
+        sse_loop(&mut stream.as_bytes(), &mut out, None).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "Hello");
     }
 
@@ -717,7 +733,7 @@ mod tests {
     fn sse_loop_stops_at_eof() {
         let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n";
         let mut out = Vec::new();
-        sse_loop(&mut stream.as_bytes(), &mut out).unwrap();
+        sse_loop(&mut stream.as_bytes(), &mut out, None).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "x");
     }
 
@@ -728,7 +744,7 @@ mod tests {
             fail_after: 0,
             calls: 0,
         };
-        let err = sse_loop(&mut reader, &mut out).unwrap_err();
+        let err = sse_loop(&mut reader, &mut out, None).unwrap_err();
         assert!(err.contains("failed to read stream"));
     }
 
@@ -739,7 +755,7 @@ mod tests {
             fail_after: 0,
             calls: 0,
         };
-        let err = sse_loop(&mut stream.as_bytes(), &mut writer).unwrap_err();
+        let err = sse_loop(&mut stream.as_bytes(), &mut writer, None).unwrap_err();
         assert!(err.contains("failed to write output"));
     }
 
@@ -751,7 +767,7 @@ mod tests {
             fail_after: 1,
             calls: 0,
         };
-        let err = sse_loop(&mut stream.as_bytes(), &mut writer).unwrap_err();
+        let err = sse_loop(&mut stream.as_bytes(), &mut writer, None).unwrap_err();
         assert!(err.contains("failed to write output"));
         assert_eq!(writer.calls, 2);
     }
@@ -900,7 +916,7 @@ mod tests {
                       data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\
                       data: [DONE]\n";
         let mut out = Vec::new();
-        let counted = sse_loop(&mut stream.as_bytes(), &mut out).unwrap();
+        let counted = sse_loop(&mut stream.as_bytes(), &mut out, None).unwrap();
         assert_eq!(out, b"a");
         assert_eq!(
             counted
@@ -1194,7 +1210,7 @@ mod tests {
         ]
         .join("\n");
         let mut out = Collector::default();
-        let reply = sse_loop(&mut stream.as_bytes(), &mut out).unwrap();
+        let reply = sse_loop(&mut stream.as_bytes(), &mut out, None).unwrap();
         let call = |id: &str, name: &str, arguments: &str| ToolCall {
             id: id.into(),
             name: name.into(),
