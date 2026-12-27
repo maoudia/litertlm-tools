@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/maoudia/litertlm-tools/compare/v0.8.0...v0.9.0) (2026-12-27)
+
+
+### Features
+
+* **studio:** agents on the GPU, NPU and CPU at once, with jobs, teams and a live view ([#39](https://github.com/maoudia/litertlm-tools/issues/39)) ([cd4860b](https://github.com/maoudia/litertlm-tools/commit/cd4860b7c2f0a192371e9dea15e4d9fa3bb222a3))
+
 ## [0.8.0](https://github.com/maoudia/litertlm-tools/compare/v0.7.0...v0.8.0) (2026-12-27)
 
 
