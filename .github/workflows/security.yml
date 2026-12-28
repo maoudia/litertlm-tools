@@ -95,7 +95,7 @@ jobs:
       # No rolling v2 major tag exists for this action; version tag + Dependabot.
       # continue-on-error: findings are a triage signal here — the gates are
       # cargo-deny/cargo-audit above (same posture as RetroBoard's osv job).
-      - uses: google/osv-scanner-action/osv-scanner-action@v2.8.0
+      - uses: google/osv-scanner-action/osv-scanner-action@v2.8.1
         continue-on-error: true
         with:
           scan-args: |-
