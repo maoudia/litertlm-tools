@@ -223,10 +223,15 @@ pub fn served(main: &ServerCmds) -> Vec<Served> {
     first.into_iter().chain(lanes).collect()
 }
 
-/// The models `backend` can run, builds made for it alone first.
-pub fn fitting(rows: &[ModelRow], backend: Backend) -> Vec<String> {
+/// The models `backend` can run, builds made for it alone first, and of those
+/// the one with the largest context `window`.
+pub fn fitting(
+    rows: &[ModelRow],
+    backend: Backend,
+    window: impl Fn(&str) -> Option<u32>,
+) -> Vec<String> {
     let mut fit: Vec<&ModelRow> = rows.iter().filter(|r| r.runs.contains(&backend)).collect();
-    fit.sort_by_key(|r| r.runs.len());
+    fit.sort_by_key(|r| (r.runs.len(), std::cmp::Reverse(window(&r.id))));
     fit.into_iter().map(|r| r.id.clone()).collect()
 }
 
@@ -368,11 +373,18 @@ mod tests {
         let rows = [
             row("any", &[Backend::Gpu, Backend::Cpu][..]),
             row("apple", &[Backend::Npu]),
+            row("apple-32k", &[Backend::Npu]),
             row("metal", &[Backend::Gpu]),
         ];
-        assert_eq!(fitting(&rows, Backend::Gpu), ["metal", "any"]);
-        assert_eq!(fitting(&rows, Backend::Npu), ["apple"]);
-        assert_eq!(fitting(&rows, Backend::Cpu), ["any"]);
+        let window = |id: &str| match id {
+            "apple" => Some(4096),
+            "metal" => None,
+            _ => Some(32768),
+        };
+        let fit = |backend| fitting(&rows, backend, window);
+        assert_eq!(fit(Backend::Gpu), ["metal", "any"]);
+        assert_eq!(fit(Backend::Npu), ["apple-32k", "apple"]);
+        assert_eq!(fit(Backend::Cpu), ["any"]);
     }
 
     #[cfg(unix)]

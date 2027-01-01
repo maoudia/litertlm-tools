@@ -280,10 +280,11 @@ keeps the command layer over `lmkit-core` and renders:
 ### Agents on the GPU, NPU and CPU at once
 
 The chat uses one accelerator. The **Agents** tab of the side panel can start
-one more model on each of the others, so all three work at the same time. The
+one more model on each of the others, so they work at the same time. The
 button beside the context meter shows which ones are running and opens the tab.
 
-1. Pick a model for each accelerator and press **Start**, or **Start all**.
+1. Pick a model for each accelerator and press **Start**, or **Start NPU and
+   GPU** for those two.
    Each one runs as a `litert-lm` server of its own (a lane), which only this
    computer can reach. It keeps its model in memory until you press **Stop**,
    and stays on when the app closes.
@@ -292,16 +293,16 @@ button beside the context meter shows which ones are running and opens the tab.
 3. Read, copy or add an answer to your message. Answers stay until you remove
    them or close the window.
 
-| Agent | What it does | Tools | First choice |
-| --- | --- | --- | --- |
-| Scout | finds facts | all but writing files | NPU |
-| Builder (default) | does the work | all that are on | GPU |
-| Reviewer | checks work, answers `OK:` or `FIX:` | all but writing files | CPU |
-| Team | Scout, then Builder, then Reviewer, who can send it back once | as above | as above |
+| Agent | What it does | Tools |
+| --- | --- | --- |
+| Scout | finds facts | all but writing files |
+| Builder (default) | does the work | all that are on |
+| Reviewer | checks work, answers `OK:` or `FIX:` | all but writing files |
+| Team | Scout, then Builder, then Reviewer, who can send it back once | as above |
 
-An agent takes the next free accelerator when its first choice is busy, and the
-chat's own model last. Give a Team several tasks and they go through like an
-assembly line, with every accelerator at work. A Scout or a Reviewer may still
+Agents take the free accelerator that needs the least energy: the NPU, then the
+GPU when the NPU is busy, then the CPU if you started it. Give a Team several
+tasks and they go through like an assembly line. A Scout or a Reviewer may still
 run commands, under the same approval rules as the chat. The chat model can pick
 the kind of agent too.
 
@@ -315,6 +316,16 @@ Mac with an M3 Max:
 | --- | --- | --- | --- | --- |
 | GPU alone | 106 tok/s | | | 106 tok/s |
 | All three | 105 tok/s | 51 tok/s | 44 tok/s | 200 tok/s |
+
+What it costs, on the same Mac, for jobs that each summarise a log of about
+5,800 tokens (32k windows, power of the whole computer):
+
+| At work | Jobs a minute | Power | Energy a job, above idle |
+| --- | --- | --- | --- |
+| NPU | 18 | 22 W | 44 J |
+| NPU and GPU | 38 | 57 W | 76 J |
+| GPU | 25 | 53 W | 108 J |
+| All three | 36 | 71 W | 105 J |
 
 ### What the model may run
 
