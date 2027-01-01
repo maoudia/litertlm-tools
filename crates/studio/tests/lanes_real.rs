@@ -54,7 +54,6 @@ fn every_accelerator_answers_at_the_same_time() {
         let config = agent::Config {
             watch: Watch::default(),
             seats,
-            chat: None,
             pool: Pool::default(),
             windows: Default::default(),
         };

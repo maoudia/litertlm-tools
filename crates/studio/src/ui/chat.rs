@@ -4866,11 +4866,12 @@ mod ui_tests {
         cx.run_until_parked();
 
         click(cx, "lanes-start");
-        settle(cx, |cx| {
-            shown(cx, "lane-npu-Ready") && shown(cx, "lane-cpu-Ready")
-        });
+        settle(cx, |cx| shown(cx, "lane-npu-Ready"));
         assert!(shown(cx, "off:lanes-start") && shown(cx, "on:lit-npu"));
-        // The lanes first, the chat's own model last.
+        // The CPU only when asked for by itself.
+        assert_eq!(seated(&view, cx), [Backend::Npu, Backend::Gpu]);
+        click(cx, "lane-start-cpu");
+        settle(cx, |cx| shown(cx, "lane-cpu-Ready"));
         let all = [Backend::Npu, Backend::Cpu, Backend::Gpu];
         assert_eq!(seated(&view, cx), all);
 

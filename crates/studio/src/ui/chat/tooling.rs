@@ -357,8 +357,7 @@ impl ChatView {
         Some((split_spec(&spec).1.unwrap_or(Backend::Gpu), spec))
     }
 
-    /// Where agents can work now: the lanes that run, then the chat's own
-    /// model, last so its warm cache is kept while there is another.
+    /// Where agents can work now: the lanes that run, and the chat's own model.
     pub(super) fn seats(&self, cx: &gpui::App) -> Vec<Seat> {
         let chat = self.cmds.as_ref().ok().and_then(|c| {
             let (host, port) = c.addr().ok()?;
@@ -395,7 +394,6 @@ impl ChatView {
         crate::agent::Config {
             watch,
             seats,
-            chat: self.chat_on(cx).map(|(backend, _)| backend),
             pool: self.pool.clone(),
             windows,
         }

@@ -17,8 +17,7 @@ type Question = (ToolCall, std::sync::mpsc::Sender<bool>);
 /// An accelerator, and the speed last reached there in tokens a second.
 type Place = (Backend, Option<f64>);
 
-/// What an agent is for: how it is told to work, which tools it gets and
-/// which accelerator it would rather have.
+/// What an agent is for: how it is told to work and which tools it gets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Job {
     Scout,
@@ -69,9 +68,9 @@ impl Job {
 
     pub fn about(self) -> &'static str {
         match self {
-            Job::Scout => "Finds facts in files, commands and the web. NPU first.",
-            Job::Builder => "Does the work, with every tool that is on. GPU first.",
-            Job::Reviewer => "Checks work and says what is wrong. CPU first.",
+            Job::Scout => "Finds facts in files, commands and the web.",
+            Job::Builder => "Does the work, with every tool that is on.",
+            Job::Reviewer => "Checks work and says what is wrong.",
             Job::Team => "Scout, then Builder, then Reviewer, who can send it back once.",
         }
     }
@@ -98,15 +97,6 @@ impl Job {
     /// Whether it may use tool `name`.
     fn may(self, name: &str) -> bool {
         name != "write_file" || matches!(self, Job::Builder | Job::Team)
-    }
-
-    /// The accelerators, the one it would rather have first.
-    fn order(self) -> [Backend; 3] {
-        match self {
-            Job::Scout => [Backend::Npu, Backend::Cpu, Backend::Gpu],
-            Job::Builder | Job::Team => [Backend::Gpu, Backend::Npu, Backend::Cpu],
-            Job::Reviewer => [Backend::Cpu, Backend::Npu, Backend::Gpu],
-        }
     }
 }
 
@@ -275,12 +265,8 @@ impl Watch {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub watch: Watch,
-    /// The models it may work on; it takes the first free one, in the order
-    /// its job prefers.
+    /// The models it may work on; it takes the first free one, in [`ORDER`].
     pub seats: Vec<Seat>,
-    /// The accelerator of the chat's own model, taken last so that its warm
-    /// cache is kept while there is another.
-    pub chat: Option<Backend>,
     pub pool: Pool,
     /// The context window set for a spec, in tokens; else [`WINDOW`].
     pub windows: std::collections::HashMap<String, u64>,
@@ -288,6 +274,10 @@ pub struct Config {
 
 /// What a model holds when nothing is known of it.
 const WINDOW: u64 = 4096;
+
+/// The least energy for the same task first. Above idle, a long prompt took
+/// 44 J on the NPU, 108 J on the GPU, and far more on the CPU (M3 Max).
+const ORDER: [Backend; 3] = [Backend::Npu, Backend::Gpu, Backend::Cpu];
 
 pub const TOOL: &str = "run_agent";
 const ROUNDS: usize = 6;
@@ -370,11 +360,7 @@ fn objects(said: &str) -> bool {
 fn work(config: &Config, context: &Context, job: Job, task: &str) -> Result<String, String> {
     let mut inner = context.clone();
     let mut seats = config.seats.clone();
-    let order = job.order();
-    seats.sort_by_key(|seat| {
-        let chat = Some(seat.backend) == config.chat;
-        (chat, order.iter().position(|b| *b == seat.backend))
-    });
+    seats.sort_by_key(|seat| ORDER.iter().position(|b| *b == seat.backend));
     *config.watch.at.lock().unwrap() = None;
     let claim =
         config
@@ -590,7 +576,6 @@ mod tests {
         Config {
             watch: Watch::default(),
             seats: vec![seat(Backend::Gpu, port)],
-            chat: None,
             pool: Pool::default(),
             windows: [("m".to_string(), window)].into(),
         }
@@ -811,21 +796,22 @@ mod tests {
     }
 
     #[test]
-    fn each_job_takes_the_accelerator_it_prefers_and_the_chat_s_last() {
+    fn every_job_takes_the_free_accelerator_that_needs_the_least_energy() {
         let dir = tempfile::tempdir().unwrap();
         let context = context(dir.path(), tools::Approval::Ask);
-        for (job, chat, at) in [
-            (Job::Scout, None, Backend::Npu),
-            (Job::Builder, None, Backend::Gpu),
-            (Job::Reviewer, None, Backend::Cpu),
-            (Job::Builder, Some(Backend::Gpu), Backend::Npu),
+        for (job, busy, at) in [
+            (Job::Scout, 0, Backend::Npu),
+            (Job::Builder, 0, Backend::Npu),
+            (Job::Reviewer, 1, Backend::Gpu),
+            (Job::Builder, 2, Backend::Cpu),
         ] {
             let (port, _) = serve(vec![ANSWERS]);
             let config = Config {
                 seats: Backend::AUTO.map(|b| seat(b, port)).to_vec(),
-                chat,
                 ..config(port, 8192)
             };
+            let taken = ORDER[..busy].iter().map(|b| [seat(*b, port)]);
+            let _taken: Vec<_> = taken.map(|s| config.pool.claim(&s, || false)).collect();
             run(&config, &context, job, "x").unwrap();
             assert_eq!(config.watch.at().unwrap().0, at, "{job:?}");
         }
