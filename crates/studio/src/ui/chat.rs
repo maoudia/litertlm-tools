@@ -2652,6 +2652,8 @@ mod tests {
 
     #[gpui::test]
     async fn a_failed_regenerate_keeps_the_old_answer(cx: &mut gpui::TestAppContext) {
+        // The request has a thread of its own.
+        cx.executor().allow_parking();
         let view = cx.new(|cx| ChatView::with_cmds(Err("unset".into()), cx));
         let dir = tempfile::tempdir().unwrap();
         // Nothing listens on port 1, so the turn cannot start.
@@ -2709,6 +2711,8 @@ mod tests {
 
     #[gpui::test]
     async fn send_without_server_sets_error_and_keeps_input(cx: &mut gpui::TestAppContext) {
+        // The request has a thread of its own.
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         // Port 1: the developer's own server may hold the default port.
         std::fs::write(dir.path().join("config.toml"), "port = 1\n").unwrap();
@@ -2736,6 +2740,8 @@ mod tests {
 
     #[gpui::test]
     async fn a_failed_send_keeps_the_attached_files(cx: &mut gpui::TestAppContext) {
+        // The request has a thread of its own.
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.txt");
         std::fs::write(&file, "hi").unwrap();
