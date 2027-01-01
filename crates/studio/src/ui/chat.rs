@@ -1885,18 +1885,27 @@ impl Fill {
 }
 
 impl ChatView {
+    /// The tokens the model of `spec` holds, once known: what the spec asks
+    /// for, else the saved setting, else the model's own.
+    fn window(&self, spec: &str, cx: &gpui::App) -> Option<u64> {
+        let id = engine::split_spec(spec).0;
+        let asked = spec.split(',').nth(2).and_then(|n| n.parse().ok());
+        let saved = || {
+            let saved = crate::modelconfig::load(self.cli_base.as_deref()?, id).ok()?;
+            saved.get("max_num_tokens")?.as_u64()
+        };
+        let own = || {
+            let library = self.library.as_ref()?.read(cx);
+            library.info.get(id)?.context.map(u64::from)
+        };
+        asked.or_else(saved).or_else(own)
+    }
+
     /// `None` until the loaded model's window is known.
     fn fill(&self, cx: &gpui::App) -> Option<Fill> {
         let spec = crate::ui::active_model(cx)?;
         let id = engine::split_spec(&spec).0;
-        // A third part of the spec overrides the model's own window.
-        let asked = spec.split(',').nth(2).and_then(|n| n.parse().ok());
-        let max = asked
-            .or_else(|| self.saved("max_num_tokens", cx))
-            .or_else(|| {
-                let library = self.library.as_ref()?.read(cx);
-                library.info.get(id)?.context.map(u64::from)
-            })?;
+        let max = self.window(&spec, cx)?;
         let used = self
             .state
             .msgs
@@ -4617,6 +4626,7 @@ mod ui_tests {
     fn an_agent_keeps_to_the_window_of_the_model_it_works_on(cx: &mut TestAppContext) {
         let sandbox = Sandbox::new();
         let (view, cx) = open(&sandbox, cx);
+        let library = with_library(&sandbox, &view, cx);
         let base = sandbox.state().join("cli");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(
@@ -4625,7 +4635,20 @@ mod ui_tests {
         )
         .unwrap();
         view.update(cx, |v, _| v.cli_base = Some(base));
-        for (spec, window) in [("alpha,cpu", Some(8192)), ("beta,cpu", None)] {
+        library.update(cx, |l, _| {
+            let info = engine::Info {
+                context: Some(32768),
+                ..Default::default()
+            };
+            l.info = [("alpha".into(), info), ("gamma".into(), info)].into();
+        });
+        // What is asked for, else what is saved, else the model's own.
+        for (spec, window) in [
+            ("alpha,cpu,2048", Some(2048)),
+            ("alpha,cpu", Some(8192)),
+            ("gamma,cpu", Some(32768)),
+            ("beta,cpu", None),
+        ] {
             cx.update(|_, cx| crate::ui::set_active_model(Some(spec.into()), &sandbox.state(), cx));
             let config = view.read_with(cx, |v, cx| v.agent_config(Default::default(), cx));
             assert_eq!(config.windows.get(spec).copied(), window);
