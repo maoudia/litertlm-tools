@@ -390,12 +390,8 @@ impl ChatView {
     pub(super) fn agent_config(&self, watch: Watch, cx: &gpui::App) -> crate::agent::Config {
         let seats = self.seats(cx);
         // Each model has its own window, not that of the chat's.
-        let set = |seat: &Seat| {
-            let id = split_spec(&seat.spec).0;
-            let saved = crate::modelconfig::load(self.cli_base.as_deref()?, id).ok()?;
-            Some((seat.spec.clone(), saved.get("max_num_tokens")?.as_u64()?))
-        };
-        let windows = seats.iter().filter_map(set).collect();
+        let window = |seat: &Seat| Some((seat.spec.clone(), self.window(&seat.spec, cx)?));
+        let windows = seats.iter().filter_map(window).collect();
         crate::agent::Config {
             watch,
             seats,

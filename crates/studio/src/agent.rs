@@ -286,13 +286,14 @@ pub struct Config {
     pub windows: std::collections::HashMap<String, u64>,
 }
 
-/// What every model holds.
+/// What a model holds when nothing is known of it.
 const WINDOW: u64 = 4096;
 
 pub const TOOL: &str = "run_agent";
 const ROUNDS: usize = 6;
-/// Characters to a token, low on purpose so the window is not overrun.
-const CHARS_PER_TOKEN: usize = 3;
+/// Characters to a token, where the server has not counted yet. Logs and code
+/// have about 2, prose 4: low, so that the window is not overrun.
+const CHARS_PER_TOKEN: usize = 2;
 /// Characters of an agent's answer handed to the next one of a team.
 const HANDED: usize = 2000;
 /// Characters shown of a step.
@@ -388,23 +389,31 @@ fn work(config: &Config, context: &Context, job: Job, task: &str) -> Result<Stri
     config.watch.sits(seat.backend, None);
     let who = format!("{} on the {}", job.label(), seat.backend.label());
     config.watch.begin(job.icon(), who, true);
-    let tokens = config.windows.get(&seat.spec).copied().unwrap_or(WINDOW);
-    let window = tokens as usize * CHARS_PER_TOKEN;
+    let tokens = config.windows.get(&seat.spec).copied().unwrap_or(WINDOW) as usize;
+    // Past this the model must answer: the rest is for the answer.
+    let most = tokens * 4 / 5;
+    let count = |text: &str| text.chars().count().div_ceil(CHARS_PER_TOKEN);
+    let mut used = count(task);
     let mut history = vec![message(Role::User, task)];
     let mut early = false;
+    // It fell silent: one more request, without tools, for its answer.
+    let mut silent = false;
     let mut round = 0;
     loop {
         if config.watch.stopped() {
             return Err("stopped by the user".into());
         }
-        let used: usize = history.iter().map(|m| m.content.len()).sum();
-        let full = (used * 100 / window.max(1)).min(100);
+        let full = (used * 100 / tokens.max(1)).min(100);
         config
             .watch
             .log("brain", format!("Thinking · window {full}% full"));
-        early = early || used * 5 > window * 4;
+        early = early || used > most;
         // The last round, or a full window, has no tools: it must answer.
-        let last = early || round >= ROUNDS;
+        let last = early || silent || round >= ROUNDS;
+        // Without being told, a model kept from its tools writes out a call.
+        if last && (silent || round > 0) {
+            history.push(message(Role::User, "Answer now, from what you have."));
+        }
         inner.enabled = config.watch.rules(&context.enabled);
         let extras = Extras {
             thinking: Some(false),
@@ -436,18 +445,33 @@ fn work(config: &Config, context: &Context, job: Job, task: &str) -> Result<Stri
         if !reply.finished {
             return Err(format!("the {} model was stopped", seat.backend.label()));
         }
+        let held = reply
+            .usage
+            .as_ref()
+            .map(|usage| (usage.prompt_tokens + usage.completion_tokens) as usize);
         if let (Some(began), Some(usage)) = (written.began, reply.usage) {
             let speed = usage.completion_tokens as f64 / began.elapsed().as_secs_f64();
             config.watch.sits(seat.backend, Some(speed));
         }
         let text = String::from_utf8_lossy(&written.text).trim().to_string();
+        used = held.unwrap_or(used + count(&text));
+        if text.is_empty() && (reply.calls.is_empty() || last) {
+            if silent {
+                return Err("the model gave no answer".into());
+            }
+            silent = true;
+            continue;
+        }
         if reply.calls.is_empty() || last {
             let note = if early {
                 "[stopped early: its window was full]\n"
             } else {
                 ""
             };
-            return Ok(format!("{note}{}", cut(&text, window / 4)));
+            return Ok(format!(
+                "{note}{}",
+                cut(&text, tokens * CHARS_PER_TOKEN / 4)
+            ));
         }
         history.push(HistoryMsg {
             tool_calls: reply.calls.clone(),
@@ -473,6 +497,9 @@ fn work(config: &Config, context: &Context, job: Job, task: &str) -> Result<Stri
                 config.watch.amend(|text| format!("{text} (failed: {e})"));
                 format!("Error: {e}")
             });
+            // One long result must not overrun the window.
+            let result = cut(&result, most.saturating_sub(used) * CHARS_PER_TOKEN);
+            used += count(&result);
             history.push(HistoryMsg {
                 tool_call_id: Some(call.id.clone()),
                 ..message(Role::Tool, &result)
@@ -889,12 +916,12 @@ mod tests {
     fn a_window_is_full_past_four_fifths_and_the_answer_takes_a_quarter_of_it() {
         let dir = tempfile::tempdir().unwrap();
         let context = context(dir.path(), tools::Approval::Reads);
-        // 5 tokens are 15 characters: 12 still fit, 13 do not.
-        for (task, early) in [("twelve chars", false), ("thirteen char", true)] {
+        // 5 tokens are 10 characters: 8 still fit, 9 do not.
+        for (task, early) in [("8 chars.", false), ("9 chars..", true)] {
             let (port, seen) = serve(vec![ANSWERS]);
             let answer = run(&config(port, 5), &context, Job::Builder, task).unwrap();
             assert_eq!(answer.starts_with("[stopped early"), early, "{answer}");
-            assert!(answer.ends_with("it …"), "{answer}");
+            assert!(answer.ends_with("it…"), "{answer}");
             assert_eq!(seen.lock().unwrap()[0].contains(r#""tools""#), !early);
         }
     }
@@ -962,6 +989,59 @@ mod tests {
         .unwrap();
         assert!(answer.starts_with("[stopped early"), "{answer}");
         assert!(!seen.lock().unwrap()[0].contains(r#""tools""#));
+    }
+
+    #[test]
+    fn a_model_that_falls_silent_is_asked_once_more_for_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let context = context(dir.path(), tools::Approval::Reads);
+        let (port, seen) = serve(vec![ASKS_FOR_A_FILE, says(""), ANSWERS]);
+        let answer = run(&config(port, 8192), &context, Job::Scout, "x").unwrap();
+        assert_eq!(answer, "it says hello");
+        let seen = seen.lock().unwrap();
+        assert!(seen[2].contains("Answer now") && !seen[2].contains(r#""tools""#));
+        let (port, _) = serve(vec![says(""), says("")]);
+        let error = run(&config(port, 8192), &context, Job::Scout, "x").unwrap_err();
+        assert_eq!(error, "the model gave no answer");
+    }
+
+    #[test]
+    fn a_long_result_is_cut_to_the_room_left_by_the_servers_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x".repeat(5000)).unwrap();
+        let counted = ASKS_FOR_A_FILE.replace(
+            "data: [DONE]",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":690,\"completion_tokens\":10,\
+             \"total_tokens\":700}}\n\ndata: [DONE]",
+        );
+        let (port, seen) = serve(vec![counted.leak(), ANSWERS]);
+        let context = context(dir.path(), tools::Approval::Reads);
+        run(&config(port, 1000), &context, Job::Builder, "read it").unwrap();
+        // 800 of the 1,000 may fill up, 700 are taken: 100 tokens are left.
+        let sent = &seen.lock().unwrap()[1];
+        assert!(sent.contains(&"x".repeat(150)), "{sent}");
+        assert!(!sent.contains(&"x".repeat(201)), "{sent}");
+    }
+
+    #[test]
+    fn with_no_room_left_it_is_told_to_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let counted = ASKS_FOR_A_FILE.replace(
+            "data: [DONE]",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":890,\"completion_tokens\":10,\
+             \"total_tokens\":900}}\n\ndata: [DONE]",
+        );
+        let (port, seen) = serve(vec![counted.leak(), ANSWERS]);
+        let context = context(dir.path(), tools::Approval::Reads);
+        let answer = run(&config(port, 1000), &context, Job::Builder, "read it").unwrap();
+        assert!(answer.starts_with("[stopped early"), "{answer}");
+        let sent = &seen.lock().unwrap()[1];
+        assert!(
+            sent.contains("Answer now") && !sent.contains(r#""tools""#),
+            "{sent}"
+        );
     }
 
     #[test]
