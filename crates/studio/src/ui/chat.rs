@@ -3287,6 +3287,7 @@ mod ui_tests {
         click(cx, "chat-project");
         cx.run_until_parked();
         assert!(shown(cx, "found-0") && shown(cx, "found-1") && !shown(cx, "project-none"));
+        assert!(shown(cx, "project-heading") && !shown(cx, "project-more"));
         click(cx, "found-0");
         view.read_with(cx, |v, _| {
             assert_eq!(v.folder(), Some(app.clone()));
@@ -3323,6 +3324,9 @@ mod ui_tests {
         search.update(cx, |input, cx| input.set_content("site", cx));
         cx.run_until_parked();
         assert!(shown(cx, "found-0") && !shown(cx, "project-0"));
+        search.update(cx, |input, cx| input.set_content("app", cx));
+        cx.run_until_parked();
+        assert!(shown(cx, "project-0") && !shown(cx, "project-heading"));
         search.update(cx, |input, cx| input.set_content("", cx));
         cx.run_until_parked();
 
@@ -3344,6 +3348,7 @@ mod ui_tests {
         click(cx, "chat-project");
         cx.run_until_parked();
         assert!(shown(cx, "on:project-1") && shown(cx, "project-none"));
+        assert!(shown(cx, "from-project-0") && !shown(cx, "from-project-1"));
         click(cx, "forget-project-1");
         assert!(home.path().join("fresh").is_dir());
         view.read_with(cx, |v, _| {
@@ -5557,13 +5562,27 @@ mod ui_tests {
         };
         set_msgs(&view, talk(1), cx);
         assert!(!shown(cx, "rail-0"), "nothing to jump between");
+        set_msgs(&view, talk(2), cx);
+        assert!(shown(cx, "rail-0"), "two to jump between");
         set_msgs(&view, talk(3), cx);
         cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(700.)));
         cx.run_until_parked();
+        // At the end of the transcript, only the last exchange is in view.
+        // The marks go by what was painted before, so paint once more.
+        view.update(cx, |v, cx| {
+            v.scroll.scroll_to_bottom();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(shown(cx, "on:rail-4") && !shown(cx, "on:rail-0"));
         let at = cx.debug_bounds("rail-0").unwrap().center();
         cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
         cx.run_until_parked();
-        assert!(shown(cx, "rail-card-0"));
+        assert!(shown(cx, "rail-card-0") && shown(cx, "on:rail-0"));
+        let card = cx.debug_bounds("rail-card-0").unwrap();
+        assert!(card.top() < at.y, "beside the mark, not under it");
         let next = cx.debug_bounds("rail-2").unwrap().center();
         cx.simulate_mouse_move(next, None, gpui::Modifiers::default());
         cx.run_until_parked();
