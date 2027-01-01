@@ -1,8 +1,10 @@
 name: Mutation
 
-# The CLI and the Studio mutants take hours of macOS. They run apart from
-# Reports, so a report is not held back, and only for the newest main: an
-# older run still going is cancelled.
+# The CLI and the Studio, UI included: every mutant must be caught. Linux first,
+# where a public repository gets many runners; then macOS for what survived
+# there, since some code is only compiled on a Mac. It runs apart from Reports,
+# so a report is not held back, and only for the newest main: an older run still
+# going is cancelled. Reports publishes the results when it has finished.
 on:
   push:
     branches: [main]
@@ -12,40 +14,100 @@ permissions:
   contents: read
 
 concurrency:
-  group: mutation
+  group: mutation-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # Each mutant links the test binaries again: without debug info it is faster.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  mutation-app:
-    # The CLI and the Studio, UI included: every mutant must be caught. macOS,
-    # where the whole UI is compiled and tested; sharded because the two have
-    # over 3000 mutants. A shard of 260 outran the 5 h limit, so there are 24.
+  linux:
     timeout-minutes: 300
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      # A free account runs 5 macOS jobs at once: leave 2 to CI and releases.
-      max-parallel: 3
+      # A free account runs 20 jobs at once: leave some to CI and releases.
+      max-parallel: 14
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux graphics deps
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libvulkan-dev libasound2-dev libfontconfig-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev xvfb ffmpeg mesa-vulkan-drivers
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest@0.9.154
+      - name: Mutation analysis
+        env:
+          SHARD: ${{ matrix.shard }}/28
+        run: |
+          # A test that hangs fails after 30 s: it has noticed the mutant.
+          cat > "$RUNNER_TEMP/nextest.toml" <<END
+          [profile.default]
+          slow-timeout = { period = "30s", terminate-after = 1 }
+          END
+          # The tests mostly wait, so more of them than cores. the_app_opens
+          # opens a real window; once per mutant is hundreds of them.
+          xvfb-run -a cargo mutants -p lmkit-cli -p lmkit-studio --shard "$SHARD" \
+            --test-tool nextest --timeout 180 -o mutation-out \
+            -- --config-file "$RUNNER_TEMP/nextest.toml" --test-threads 12 -E 'not test(the_app_opens)' || {
+            code=$?
+            # 2 (missed): macOS has the last word. 3: a mutant hung the tests.
+            [ "$code" -eq 2 ] || [ "$code" -eq 3 ] || exit "$code"
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-app-linux-${{ matrix.shard }}
+          path: mutation-out/mutants.out/outcomes.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  macos:
+    needs: linux
+    # Also after a failed shard: the others still have something to say.
+    if: ${{ !cancelled() }}
+    timeout-minutes: 300
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
       - run: brew install ffmpeg
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-mutants
-      # the_app_opens opens a real window; once per mutant is hundreds of them.
-      - name: Mutation analysis
+          tool: cargo-mutants,cargo-nextest@0.9.154
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-app-linux-*
+          path: linux
+      - name: Mutation analysis of what survived on Linux
+        env:
+          SHARD: ${{ matrix.shard }}/3
         run: |
-          cargo mutants -p lmkit-cli -p lmkit-studio --shard ${{ matrix.shard }}/24 \
-            --timeout 180 -o mutation-out -- -- --skip the_app_opens || {
+          node scripts/quality/missed_mutants.mjs linux/*/outcomes.json > missed.txt
+          wc -l missed.txt
+          [ -s missed.txt ] || exit 0
+          only=()
+          while IFS= read -r name; do only+=(--re "$name"); done < missed.txt
+          cat > "$RUNNER_TEMP/nextest.toml" <<END
+          [profile.default]
+          slow-timeout = { period = "30s", terminate-after = 1 }
+          END
+          cargo mutants -p lmkit-cli -p lmkit-studio "${only[@]}" --shard "$SHARD" \
+            --test-tool nextest --timeout 180 -o mutation-out \
+            -- --config-file "$RUNNER_TEMP/nextest.toml" --test-threads 12 -E 'not test(the_app_opens)' || {
             code=$?
             # 3: a mutant hung the tests, so they noticed it. 2 (missed) fails.
             [ "$code" -eq 3 ] || exit "$code"
@@ -53,7 +115,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: mutants-app-${{ matrix.shard }}
+          name: mutants-app-macos-${{ matrix.shard }}
           path: mutation-out/mutants.out/outcomes.json
           retention-days: 30
           if-no-files-found: ignore

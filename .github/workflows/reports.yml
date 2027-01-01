@@ -5,7 +5,7 @@ name: Reports
 # mutation analysis against that exact commit, add the last results of the
 # other workflows (CI, Security, Fuzz, Mutation), convert it all to Allure, and
 # publish it to GitHub Pages. It also runs when Mutation has finished, which
-# takes up to a day: its results would else wait for the next push.
+# takes hours: its results would else wait for the next push.
 #
 # Safety: the branches: [main] filter matches the triggering run's HEAD
 # branch, NOT the PR base — a fork PR whose head branch is named main (the
