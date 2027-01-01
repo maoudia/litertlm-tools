@@ -1,8 +1,11 @@
 name: Reports
 
 # Quality reports pipeline (RetroBoard pattern): after every CI run on main,
-# re-run the test suite and the mutation analysis against that exact commit,
-# convert the results to Allure, and publish them to GitHub Pages.
+# re-run the test suite (macOS, Linux, Windows), the coverage and the core
+# mutation analysis against that exact commit, add the last results of the
+# other workflows (CI, Security, Fuzz, Mutation), convert it all to Allure, and
+# publish it to GitHub Pages. It also runs when Mutation has finished, which
+# takes up to a day: its results would else wait for the next push.
 #
 # Safety: the branches: [main] filter matches the triggering run's HEAD
 # branch, NOT the PR base — a fork PR whose head branch is named main (the
@@ -11,7 +14,7 @@ name: Reports
 # main-push runs (and explicit workflow_dispatch) execute code or publish.
 # The artifacts and the JUnit / mutation inputs are read-only. The dispatch
 # path re-runs the tests fresh instead of reading artifacts — simpler than
-# artifact plumbing and cheap here, the suites run in ~2 min.
+# artifact plumbing and cheap here.
 
 on:
   # zizmor: the run only reads repository state (the test artifacts and the
@@ -19,7 +22,7 @@ on:
   # below check workflow_run.event == 'push', so only main-push runs execute
   # anything (a fork PR whose head branch is named main is filtered by that).
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [CI]
+    workflows: [CI, Mutation]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -45,11 +48,21 @@ env:
 
 jobs:
   tests:
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macOS }
+          - { os: ubuntu-latest, name: Linux }
+          - { os: windows-latest, name: Windows }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     # Guard: only run for main-push CI runs or explicit dispatch — never for
     # a PR-triggered run (see the safety note at the top).
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'cancelled')
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,7 +72,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # lmkit-studio (GPUI) needs Linux graphics deps; tests run headless.
       - name: Install Linux graphics deps
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libvulkan-dev libasound2-dev libfontconfig-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev xvfb ffmpeg mesa-vulkan-drivers
+      # The recorder tests drive a real ffmpeg.
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -67,7 +85,7 @@ jobs:
       # (0.9.154). Bump deliberately, and re-check the config schema.
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@0.9.154,cargo-llvm-cov
       # Prove the converters in CI before using them (node:test suite).
       # Keep the quoted glob: the directory form does not work on node 22/26.
       - name: Converter self-tests
@@ -81,28 +99,55 @@ jobs:
       # delimiter expands $GITHUB_WORKSPACE (the only $ in the heredoc body).
       # Also: `report-skipped` is not a valid key in nextest 0.9.154 — it is
       # warned as unknown and silently dropped, so it is not used here.
-      - name: Unit tests (nextest, JUnit via generated config)
+      # Single quotes: a Windows path has backslashes, escapes in a TOML "string".
+      - name: nextest config
         run: |
           cat > nextest-junit.toml <<EOF
           [profile.default.junit]
-          path = "$GITHUB_WORKSPACE/junit.xml"
+          path = '$GITHUB_WORKSPACE/junit.xml'
           EOF
-          xvfb-run -a cargo nextest run --workspace --config-file nextest-junit.toml
+      - name: Tests (Linux, headless)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo nextest run --workspace --config-file nextest-junit.toml
+      - name: Tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo nextest run --workspace --config-file nextest-junit.toml
+      # Coverage is measured on macOS, as in the CI gate, with the same files
+      # left out.
+      - name: Tests and coverage (macOS)
+        if: runner.os == 'macOS'
+        env:
+          SKIP: test_io|ui/(testing|tray|webview)\.rs
+          COVERAGE_URL: https://maoudia.github.io/litertlm-tools/coverage/
+        run: |
+          rustup component add llvm-tools-preview
+          cargo llvm-cov nextest --workspace --config-file nextest-junit.toml \
+            --ignore-filename-regex "$SKIP" --lcov --output-path lcov.info
+          cargo llvm-cov report --ignore-filename-regex "$SKIP" --html --output-dir coverage
+          node scripts/quality/coverage_to_allure.mjs lcov.info "$GITHUB_WORKSPACE" allure-results-unit "$COVERAGE_URL"
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
+        with:
+          name: coverage-html
+          path: coverage/html
+          retention-days: 7
       # always: junit.xml must reach the report even when tests fail — the
       # reports are how humans see why.
       - name: Convert JUnit to Allure
         if: always()
-        run: node scripts/quality/junit_to_allure.mjs junit.xml allure-results-unit
+        env:
+          PLATFORM: ${{ matrix.name }}
+        run: node scripts/quality/junit_to_allure.mjs junit.xml allure-results-unit "$PLATFORM"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: junit.xml
+          name: junit-${{ matrix.name }}
           path: junit.xml
           retention-days: 7
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: allure-results-unit
+          name: allure-results-unit-${{ matrix.name }}
           path: allure-results-unit
           retention-days: 14
           if-no-files-found: ignore
@@ -110,7 +155,7 @@ jobs:
   mutation:
     timeout-minutes: 90
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'cancelled')
     steps:
       - uses: actions/checkout@v7
         with:
@@ -165,7 +210,7 @@ jobs:
     # when this run is skipped or its runner never lands.
     timeout-minutes: 90
     runs-on: windows-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'cancelled')
     steps:
       - uses: actions/checkout@v7
         with:
@@ -295,6 +340,43 @@ jobs:
           pattern: allure-results-*
           path: results-same-run
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        continue-on-error: true # no coverage when the macOS tests failed
+        with:
+          name: coverage-html
+          path: coverage-html
+      # The last finished run on main of each other workflow: its jobs, and the
+      # mutants of the CLI and the Studio. Runs of pull requests are left out: a
+      # fork can have a branch named main. This run's own jobs are added too, so
+      # that a platform whose tests did not even build is seen.
+      - name: Results of the other workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out=results-same-run/workflows
+          add_jobs() {
+            gh run view "$1" --json workflowName,jobs > run.json
+            node scripts/quality/jobs_to_allure.mjs run.json "$out"
+          }
+          last() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?branch=main&status=completed&per_page=50" --jq \
+              '[.workflow_runs[] | select(.event != "pull_request" and (.conclusion == "success" or .conclusion == "failure"))][0].id // empty'
+          }
+          add_jobs "$GITHUB_RUN_ID"
+          for workflow in ci security fuzz mutation; do
+            id=$(last "$workflow.yml")
+            [ -z "$id" ] || add_jobs "$id"
+          done
+          # $id is now the Mutation run. Its artifacts last 30 days.
+          [ -n "$id" ] && gh run download "$id" --pattern 'mutants-app-*' --dir mutants-app \
+            || echo "::warning::no mutation results for the CLI and the Studio"
+          shopt -s nullglob
+          shards=(mutants-app/*/outcomes.json)
+          if [ "${#shards[@]}" -gt 1 ]; then
+            node scripts/quality/merge_mutations.mjs "${shards[@]}" -o app.json
+            node scripts/quality/mutation_allure.mjs app.json "$out"
+          fi
       - name: Merge result sets + verify completeness
         run: |
           set -euo pipefail
@@ -325,17 +407,26 @@ jobs:
           curl -sSLo allure.zip https://repo1.maven.org/maven2/io/qameta/allure/allure-commandline/2.46.2/allure-commandline-2.46.2.zip
           unzip -q allure.zip
       # Carry the previous report's history forward so Allure Trends works
-      # across deploys: the deployed site serves the history at its root
-      # (history/history.jsonl). The first run (or a failed fetch) simply has
-      # no history to carry — the report still generates.
+      # across deploys: the deployed site serves it under history/. The first
+      # run (or a failed fetch) simply has no history to carry — the report
+      # still generates. executor.json names each point of the trend.
       - name: Fetch previous Allure history
         run: |
           mkdir -p allure-results/history
-          curl -sf https://maoudia.github.io/litertlm-tools/history/history.jsonl \
-            -o allure-results/history/history.jsonl \
-            || echo "::notice::no previous Allure history (first run or fetch failed)"
+          for f in history history-trend duration-trend categories-trend retry-trend; do
+            curl -sf "https://maoudia.github.io/litertlm-tools/history/$f.json" \
+              -o "allure-results/history/$f.json" \
+              || echo "::notice::no previous Allure $f (first run or fetch failed)"
+          done
+          cat > allure-results/executor.json <<EOF
+          {"name": "GitHub Actions", "type": "github", "buildOrder": $GITHUB_RUN_NUMBER,
+           "buildName": "Reports #$GITHUB_RUN_NUMBER",
+           "buildUrl": "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"}
+          EOF
       - name: Generate site
-        run: allure-2.46.2/bin/allure generate allure-results -o site --clean
+        run: |
+          allure-2.46.2/bin/allure generate allure-results -o site --clean
+          if [ -d coverage-html ]; then cp -R coverage-html site/coverage; fi
       # Named by attempt: a rerun keeps the first artifact, and deploy refuses
       # two with one name.
       - uses: actions/upload-pages-artifact@v5

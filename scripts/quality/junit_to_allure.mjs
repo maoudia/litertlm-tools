@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // junit_to_allure.mjs — convert a JUnit XML report to Allure result files.
 //
-// Usage: node scripts/quality/junit_to_allure.mjs <junit.xml> <out-dir>
+// Usage: node scripts/quality/junit_to_allure.mjs <junit.xml> <out-dir> [<platform>]
 //
 // Writes one <uuid>-result.json per <testcase> into <out-dir> (created if
 // missing) and exits 0. Zero runtime dependencies: the XML is parsed by the
@@ -17,11 +17,12 @@
 //
 // Allure mapping: suite label = enclosing <testsuite> name; feature label =
 // the testcase name's first "::" segment (module), else "general";
+// <platform>, when given, is the parent suite and part of the fullName: the
+// same test on two platforms would else count as one test run twice;
 // fullName = "<classname>.<name>"; historyId = sha256(fullName), stable per
 // test identity — cross-run Trends carry the previous report's history
-// forward: reports.yml fetches the deployed history.jsonl into
-// allure-results/history/ before `allure generate` (wired up in the estate
-// batch); uuid is fresh per result. start/stop are conversion-time
+// forward: reports.yml fetches the deployed history/ files into
+// allure-results/history/ before `allure generate`; uuid is fresh per result. start/stop are conversion-time
 // milliseconds — JUnit only carries per-test durations, so
 // durations are preserved (stop - start = time attribute) but absolute
 // times cluster at conversion.
@@ -29,9 +30,9 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 
-const [junitPath, outDir] = process.argv.slice(2);
+const [junitPath, outDir, platform] = process.argv.slice(2);
 if (!junitPath || !outDir) {
-  console.error("usage: node junit_to_allure.mjs <junit.xml> <out-dir>");
+  console.error("usage: node junit_to_allure.mjs <junit.xml> <out-dir> [<platform>]");
   process.exit(1);
 }
 
@@ -176,7 +177,7 @@ const results = testCases.map(({ node, suiteName }) => {
   }
   counts[status] += 1;
 
-  const fullName = classname ? `${classname}.${name}` : name;
+  const fullName = [platform, classname, name].filter(Boolean).join(".");
   const stop = Date.now();
   return {
     uuid: randomUUID(),
@@ -188,6 +189,7 @@ const results = testCases.map(({ node, suiteName }) => {
     start: stop - Math.round(timeSec * 1000),
     stop,
     labels: [
+      ...(platform ? [{ name: "parentSuite", value: `tests on ${platform}` }] : []),
       { name: "suite", value: suiteName ?? classname ?? "general" },
       { name: "feature", value: name.includes("::") ? name.split("::")[0] : "general" },
     ],

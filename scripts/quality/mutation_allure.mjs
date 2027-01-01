@@ -25,7 +25,8 @@
 // Mapping — each executed mutant becomes one Allure testcase:
 //   CaughtMutant (killed)    => passed
 //   MissedMutant (survived)  => failed, message = the mutant's location/kind
-//   Timeout    (timed out)   => failed, message = the mutant's location/kind
+//   Timeout    (timed out)   => broken: the tests hung, so they noticed it, but
+//                               none of them failed; same message
 //   Unviable (build failure) => no testcase; baseline => no testcase.
 //
 // Score = killed/(killed+survived+timed_out), matching cargo-mutants' own
@@ -80,7 +81,7 @@ for (const o of doc.outcomes) {
       break;
     case "Timeout":
       timedOut += 1;
-      mutants.push({ m, o, status: "failed" });
+      mutants.push({ m, o, status: "broken" });
       break;
     case "Unviable":
       unviable += 1;
@@ -105,7 +106,7 @@ const properties = [
 const results = mutants.map(({ m, o, status }) => {
   const name = m.name ?? "unknown mutant";
   const fullName = `mutation.${name}`;
-  const failed = status === "failed";
+  const failed = status !== "passed";
   const durationMs = (o.phase_results ?? []).reduce((a, p) => a + (p.duration ?? 0), 0) * 1000;
   const stop = Date.now();
   return {
