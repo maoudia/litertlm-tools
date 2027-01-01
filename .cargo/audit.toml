@@ -1,3 +1,0 @@
-# Kept in step with the vulnerabilities ignored in deny.toml; the reasons are there.
-[advisories]
-ignore = ["RUSTSEC-2026-0724"]
