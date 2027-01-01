@@ -144,7 +144,9 @@ impl ChatView {
         if let Some(Err(e)) = state_dir_of(&self.cmds).map(|dir| self.enabled.save(&dir)) {
             self.state.error = Some(format!("could not save the tool settings: {e}"));
         }
-        for watched in self.helpers.values().chain(self.agents.working()) {
+        let away = self.away.iter().flat_map(|chat| chat.helpers.values());
+        let here = self.helpers.values().chain(self.agents.working());
+        for watched in here.chain(away) {
             watched.0.follow_rules(&self.enabled);
         }
         cx.notify();
@@ -339,6 +341,8 @@ impl ChatView {
             .calls
             .iter()
             .filter(|c| c.result.is_none() && !c.running)
+            // Out of sight, nothing is typed into the terminal.
+            .filter(|c| !self.behind || c.call.name != super::terminal::TOOL)
             .filter(|c| {
                 let read_only = self.hub.read_only(&c.call.name, &self.enabled.mcp)
                     || context.plain_read(&c.call);
@@ -517,8 +521,18 @@ impl ChatView {
         msgs[at].role == Role::Assistant && !last && asked.is_some_and(|q| self.folded.contains(&q))
     }
 
+    /// The accelerator the next reply waits for, while others have it.
+    pub(super) fn queued(&self) -> Option<Backend> {
+        let spec = self.own.model.as_deref().unwrap_or_default();
+        let backend = split_spec(spec).1.unwrap_or(Backend::Gpu);
+        (self.sending && self.pool.busy(backend)).then_some(backend)
+    }
+
     /// At the end of the chat: what it waits for now.
     pub(super) fn waits_for(&self) -> Option<String> {
+        if let Some(backend) = self.queued() {
+            return Some(format!("Waiting for the {}…", backend.label()));
+        }
         let last = self.state.msgs.last()?;
         let agents = |c: &&Call| c.running && c.call.name == crate::agent::TOOL;
         match last.calls.iter().filter(agents).count() {
@@ -556,7 +570,7 @@ impl ChatView {
             self.helpers.insert(id.to_string(), Watched(watch.clone()));
             context.agent = Some(self.agent_config(watch, cx));
         }
-        let id = id.to_string();
+        let (key, id) = (self.own.key, id.to_string());
         let agent = context.agent.is_some();
         let work = move || {
             hub.call(&call.name, &context.enabled.mcp, &call.arguments)
@@ -570,7 +584,9 @@ impl ChatView {
         };
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |view, cx| view.answer(&id, result, cx));
+            let _ = this.update(cx, |view, cx| {
+                view.within(key, cx, |view, cx| view.answer(&id, result, cx))
+            });
         })
         .detach();
         cx.notify();

@@ -291,6 +291,7 @@ impl ChatView {
     /// The user allowed the model's command.
     pub(super) fn run_in_terminal(&mut self, id: String, call: ToolCall, cx: &mut Context<Self>) {
         let session = self.session.clone();
+        let key = self.own.key;
         let task = cx.background_spawn(async move {
             let args: Value = serde_json::from_str(&call.arguments)
                 .map_err(|e| format!("the arguments are not JSON: {e}"))?;
@@ -303,7 +304,9 @@ impl ChatView {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or_else(|e| format!("Error: {e}"));
-            let _ = this.update(cx, |view, cx| view.answer(&id, result, cx));
+            let _ = this.update(cx, |view, cx| {
+                view.within(key, cx, |view, cx| view.answer(&id, result, cx))
+            });
         })
         .detach();
     }
@@ -362,13 +365,14 @@ impl ChatView {
     /// model proposed was meant for the one before, so it is refused rather
     /// than run somewhere else.
     pub(super) fn show_terminal(&mut self, session: Option<Arc<Term>>, cx: &mut Context<Self>) {
-        let pending: Vec<String> = self.state.msgs.last().map_or_else(Vec::new, |m| {
-            m.calls
-                .iter()
-                .filter(|c| waiting(c))
-                .map(|c| c.call.id.clone())
-                .collect()
-        });
+        let of = |state: &crate::chat_state::ChatState| -> Vec<String> {
+            let calls = state.msgs.last().into_iter().flat_map(|m| &m.calls);
+            let ids = calls.filter(|c| waiting(c)).map(|c| c.call.id.clone());
+            ids.collect()
+        };
+        let here = (self.own.key, of(&self.state));
+        let away = self.away.iter().map(|c| (c.own.key, of(&c.state)));
+        let pending: Vec<_> = std::iter::once(here).chain(away).collect();
         self.session = session;
         self.terminals.part = Part::Screen;
         self.terminals.files = Files::default();
@@ -380,8 +384,12 @@ impl ChatView {
             .password
             .update(cx, |input, cx| input.set_content("", cx));
         self.terminal_error = None;
-        for id in pending {
-            self.refuse_call(&id, cx);
+        for (key, ids) in pending {
+            self.within(key, cx, |view, cx| {
+                for id in ids {
+                    view.refuse_call(&id, cx);
+                }
+            });
         }
         cx.notify();
     }

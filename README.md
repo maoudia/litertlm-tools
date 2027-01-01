@@ -277,6 +277,19 @@ keeps the command layer over `lmkit-core` and renders:
   goes with the request, its chats are listed together, and projects known to
   Claude Code, opencode and Codex can be picked.
 
+### Several chats at once
+
+A chat goes on when you open another one: its reply, its tools and its agents.
+The list of chats shows where each one stands: **Working**, **Waiting** (its
+model is busy), **Needs your OK**, **Stopped** (open it to see why) or **Done**.
+
+- Replies and agents share one queue: one at a time on each accelerator, first
+  come, first served.
+- A chat you left keeps to the model it was using until its answer is complete.
+- Nothing is approved for you: what needs a yes waits until you open the chat.
+  A chat out of sight never types into the terminal by itself.
+- Deleting a chat stops its work. So does closing the app.
+
 ### Agents on the GPU, NPU and CPU at once
 
 The chat uses one accelerator. The **Agents** tab of the side panel can start

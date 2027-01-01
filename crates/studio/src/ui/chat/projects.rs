@@ -52,19 +52,19 @@ impl ChatView {
     /// Work in `project`, or in none. The chat on screen stays with the
     /// project it belongs to, so changing starts a new one.
     pub fn choose_project(&mut self, project: Option<Project>, cx: &mut Context<Self>) {
-        // A reply being written belongs to the project it was asked in.
-        if self.state.busy || self.sending || self.running() {
-            return;
+        let folder = project.as_ref().map(|p| p.folder.clone());
+        let moves = folder != self.projects.current;
+        // First: a chat left at work stays with its project.
+        if moves {
+            self.new_chat(cx);
         }
-        let before = self.projects.current.clone();
         match project {
             Some(project) => self.projects.choose(project),
             None => self.projects.current = None,
         }
         self.keep_projects();
         self.menu = None;
-        if before != self.projects.current {
-            self.new_chat(cx);
+        if moves {
             self.look_around(cx);
         }
         cx.notify();
@@ -72,7 +72,11 @@ impl ChatView {
 
     pub(super) fn forget_project(&mut self, folder: &std::path::Path, cx: &mut Context<Self>) {
         let was_current = self.projects.current.as_deref() == Some(folder);
-        if was_current && (self.state.busy || self.sending || self.running()) {
+        let here = was_current && (self.at_work() || self.state.unanswered());
+        let mut away = self.away.iter().filter(|c| c.going());
+        if here || away.any(|c| c.project.as_deref() == Some(folder)) {
+            self.notice = Some("A chat is still at work in this project.".into());
+            cx.notify();
             return;
         }
         self.projects.remove(folder);
