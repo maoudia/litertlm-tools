@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
@@ -38,6 +39,7 @@ use crate::ui::webview;
 use crate::ui::widgets::{self, Kind};
 
 mod agents;
+mod away;
 mod bar;
 mod files;
 mod grid;
@@ -189,8 +191,16 @@ pub struct ChatView {
     pub current_session: Option<String>,
     pub notice: Option<String>,
     pub sending: bool,
-    /// Events of the turn being started, kept until its id is known.
+    /// Events of turns being started, kept until their ids are known.
     early: Vec<ChatEvent>,
+    /// What the chat on screen keeps for itself; see [`away`].
+    own: away::Own,
+    /// Chats left at work.
+    away: Vec<away::Away>,
+    /// The last key given to a chat.
+    keys: u64,
+    /// A chat of `away` is being served, not the one on screen.
+    behind: bool,
     pub stopping: bool,
     /// Files waiting to go with the next message.
     pub pending: Vec<Attachment>,
@@ -331,6 +341,10 @@ impl ChatView {
             notice: None,
             sending: false,
             early: Vec::new(),
+            own: Default::default(),
+            away: Vec::new(),
+            keys: 0,
+            behind: false,
             stopping: false,
             pending: Vec::new(),
             thinking: Thinking::Off,
@@ -441,7 +455,9 @@ impl ChatView {
 
     fn start(&mut self, prompt: String, from: Turn, cx: &mut Context<Self>) {
         let empty = prompt.is_empty() && from != Turn::Resume;
-        if empty || self.state.busy || self.sending || self.running() || self.loading_model(cx) {
+        // A chat that goes on by itself waits its turn instead.
+        let loading = from != Turn::Resume && self.loading_model(cx);
+        if empty || self.at_work() || loading {
             return;
         }
         let replace_from = match from {
@@ -458,7 +474,9 @@ impl ChatView {
         let mut kept = self.state.clone();
         kept.msgs.truncate(replace_from.unwrap_or(kept.msgs.len()));
         let history = kept.history();
-        let model = crate::ui::active_model(cx);
+        let own = self.own.model.take().filter(|_| self.behind);
+        let model = own.or_else(|| crate::ui::active_model(cx));
+        self.own.model = model.clone();
         let rows = self
             .library
             .as_ref()
@@ -473,7 +491,8 @@ impl ChatView {
         let (preset, system) = preset.map(|p| (p.name.clone(), p.system.clone())).unzip();
         let offered = self.offered(cx);
         let how = crate::tools::how_to(&offered, self.remote_host());
-        let terminal = self.terminal_context();
+        // The terminal is the business of the chat on screen.
+        let terminal = (!self.behind).then(|| self.terminal_context()).flatten();
         let project = self.projects.active().map(|p| p.folder.clone());
         // The catalog only helps a model that can then read a skill.
         let catalog = (!offered.is_empty())
@@ -488,7 +507,17 @@ impl ChatView {
         let tx = self.tx.clone();
         let prompt_task = prompt.clone();
         let sent = attachments.clone();
-        let task = cx.background_spawn(async move {
+        let key = self.own.key;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.own.stop = stop.clone();
+        self.own.in_box = draft;
+        self.own.asked = draft.then(|| ChatMsg {
+            attachments: attachments.clone(),
+            ..ChatMsg::new(Role::User, prompt.clone())
+        });
+        let pool = self.pool.clone();
+        let stopped = stop.clone();
+        let work = move || {
             let cmds = cmds?;
             let mut target = cmds.effective_with_system(model.as_deref(), system.as_deref())?;
             target.thinking = thinking;
@@ -531,21 +560,31 @@ impl ChatView {
                 .iter()
                 .map(Attachment::part)
                 .collect::<Result<Vec<_>, _>>()?;
-            bridge.spawn_turn(
-                Arc::new(GpuiEmitter(tx)),
-                &target,
-                &prompt_task,
-                &history,
-                parts,
-            )
-        });
+            // One reply or agent at a time on each accelerator.
+            let seat = crate::lanes::Seat {
+                backend: engine::split_spec(&target.model).1.unwrap_or(Backend::Gpu),
+                host: target.host.clone(),
+                port: target.port,
+                spec: target.model.clone(),
+            };
+            let Some(claim) = pool.claim(&[seat], || stopped.load(Ordering::SeqCst)) else {
+                return Ok(None);
+            };
+            let emitter = Arc::new(GpuiEmitter(tx));
+            let turn = bridge.spawn_turn(emitter, &target, &prompt_task, &history, parts)?;
+            Ok::<_, String>(Some((turn, claim)))
+        };
+        let task = agents::apart(work, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |view, cx| {
+            let turn = result.iter().flatten().map(|(turn, _)| *turn).next();
+            let started = move |view: &mut Self, cx: &mut Context<Self>| {
                 view.sending = false;
-                let early = std::mem::take(&mut view.early);
+                let question = view.own.asked.take();
+                let in_box = std::mem::take(&mut view.own.in_box);
                 match result {
-                    Ok(turn) => {
+                    Ok(Some((turn, claim))) => {
+                        view.own.claim = Some(claim);
                         if let Some(at) = replace_from {
                             view.state.msgs.truncate(at);
                         }
@@ -558,20 +597,31 @@ impl ChatView {
                             view.folded.remove(&at);
                         }
                         view.state.preset = preset;
-                        if draft {
-                            view.pending.clear();
-                            view.input.update(cx, |input, cx| input.set_content("", cx));
+                        if in_box {
+                            view.empty_composer(cx);
                         }
-                        for event in early {
+                        // Some may be of another chat's turn.
+                        for event in std::mem::take(&mut view.early) {
                             view.on_event(event, cx);
                         }
                     }
-                    Err(e) => {
-                        // The turn never started: banner only, draft stays.
-                        view.state.error = Some(e);
+                    // The turn never started: the draft stays, or the question
+                    // does when the composer was left to another chat.
+                    stopped => {
+                        view.state.msgs.extend(question.filter(|_| !in_box));
+                        view.state.error = stopped.err();
                     }
                 }
                 cx.notify();
+            };
+            this.update(cx, |view, cx| {
+                // Stopped, or deleted, just as the reply began.
+                if stop.load(Ordering::SeqCst)
+                    && let Some(turn) = turn
+                {
+                    view.bridge.cancel_turn(turn);
+                }
+                view.within(key, cx, started)
             })
             .ok();
         })
@@ -616,7 +666,8 @@ impl ChatView {
     /// A turn that failed before any reply goes back to the composer, so
     /// sending again does not stack the same question.
     fn restore_draft(&mut self, cx: &mut Context<Self>) {
-        if !self.input.read(cx).content().is_empty() || !self.pending.is_empty() {
+        // Out of sight, the composer is another chat's.
+        if self.behind || !self.input.read(cx).content().is_empty() || !self.pending.is_empty() {
             return;
         }
         if let Some(message) = self.state.msgs.pop_if(|m| m.role == Role::User) {
@@ -862,6 +913,10 @@ impl ChatView {
 
     /// Cancel the running turn; partial text stays.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.sending {
+            self.own.stop.store(true, Ordering::SeqCst);
+            return;
+        }
         let Some(turn) = self.state.turn else {
             return;
         };
@@ -881,19 +936,29 @@ impl ChatView {
     }
 
     fn on_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
-        // The reply can outrun the news of which turn it is.
-        if self.sending {
-            self.early.push(event);
-            return;
+        let turn = Some(event_turn(&event));
+        let here = (self.sending, self.state.turn, self.own.key);
+        let away = self
+            .away
+            .iter()
+            .map(|c| (c.sending, c.state.turn, c.own.key));
+        let chats: Vec<_> = std::iter::once(here).chain(away).collect();
+        match chats.iter().find(|c| !c.0 && c.1 == turn) {
+            Some(chat) => self.within(chat.2, cx, |view, cx| view.hear(event, cx)),
+            // The reply can outrun the news of which turn it is.
+            None if chats.iter().any(|c| c.0) => self.early.push(event),
+            None => {}
         }
-        if self.state.turn != Some(event_turn(&event)) {
-            return;
-        }
+    }
+
+    /// Take in an event of the chat's own turn.
+    fn hear(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
         let done = matches!(event, ChatEvent::Done { .. });
         let terminal = done || matches!(event, ChatEvent::Error { .. });
         self.state = reduce(self.state.clone(), &event);
         if terminal {
             self.stopping = false;
+            self.own.claim = None;
             if done {
                 self.autosave(cx);
                 self.advance(cx);
@@ -927,13 +992,10 @@ impl ChatView {
         self.sessions.sort_by(|a, b| a.id.cmp(&b.id));
     }
 
-    /// Start a blank conversation.
+    /// Start a blank conversation. The one on screen goes on if it is at work.
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
-        self.state = ChatState::new();
+        self.leave(cx);
         self.seed = now_seed();
-        self.current_session = None;
-        self.notice = None;
-        self.stopping = false;
         self.forget_reply_views(cx);
         cx.notify();
     }
@@ -1000,23 +1062,22 @@ impl ChatView {
 
     /// Open a saved session.
     pub fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
-            self.state = ChatState {
-                msgs: s.msgs.clone(),
-                ..ChatState::new()
-            };
-            self.current_session = Some(s.id.clone());
-            self.stopping = false;
-            let project = s.project.clone();
-            self.forget_reply_views(cx);
-            // The chat's own project comes with it.
-            if project != self.projects.current {
-                self.projects.current = project;
-                let _ = state_dir_of(&self.cmds).map(|dir| self.projects.save(&dir));
-                self.look_around(cx);
-            }
-            cx.notify();
+        if self.sessions.iter().all(|s| s.id != id) {
+            return;
         }
+        let before = self.projects.current.clone();
+        self.leave(cx);
+        self.forget_reply_views(cx);
+        if !self.come_back(id, cx)
+            && let Some(s) = self.sessions.iter().find(|s| s.id == id)
+        {
+            self.state.msgs = s.msgs.clone();
+            self.current_session = Some(s.id.clone());
+            // The chat's own project comes with it.
+            self.projects.current = s.project.clone();
+        }
+        self.follow_project(before, cx);
+        cx.notify();
     }
 
     /// Delete a saved session.
@@ -1026,9 +1087,7 @@ impl ChatView {
                 self.notice = Some(e);
             } else {
                 self.sessions.retain(|s| s.id != id);
-                if self.current_session.as_deref() == Some(id) {
-                    self.new_chat(cx);
-                }
+                self.drop_chat(id, cx);
             }
         }
         cx.notify();
@@ -1068,13 +1127,12 @@ impl ChatView {
 }
 
 impl ChatView {
-    /// Newest first; with a project chosen, only its chats.
+    /// Newest first; with a project chosen, only its chats and those at work.
     fn listed_sessions(&self) -> impl Iterator<Item = &Session> {
         let project = self.projects.current.as_ref();
-        self.sessions
-            .iter()
-            .rev()
-            .filter(move |s| project.is_none() || s.project.as_ref() == project)
+        self.sessions.iter().rev().filter(move |s| {
+            project.is_none() || s.project.as_ref() == project || self.stands(&s.id).is_some()
+        })
     }
 
     fn history_list(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1107,6 +1165,14 @@ impl ChatView {
                 let del_id = id.clone();
                 let active = current.as_deref() == Some(id.as_str());
                 let selected = widgets::mark(active, format!("on:session-{id}"));
+                let stands = self.stands(&id).map(|text| {
+                    let color = match text {
+                        away::NEEDS_YOU => theme.accent,
+                        _ => theme.muted,
+                    };
+                    let mark = widgets::mark(true, format!("session-{id}-{text}"));
+                    div().text_xs().text_color(color).children(mark).child(text)
+                });
                 div()
                     .flex()
                     .flex_none()
@@ -1130,6 +1196,7 @@ impl ChatView {
                             .truncate()
                             .cursor_pointer()
                             .child(session.title.clone())
+                            .children(stands)
                             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _w, cx| {
                                 this.open_session(&id, cx)
                             })),
@@ -2167,7 +2234,7 @@ impl gpui::Render for ChatView {
             .child(transcript)
             .children(rail);
 
-        let send = if busy {
+        let send = if busy || self.queued().is_some() {
             widgets::button(
                 "chat-stop",
                 Some("stop"),
@@ -2585,6 +2652,8 @@ mod tests {
 
     #[gpui::test]
     async fn a_failed_regenerate_keeps_the_old_answer(cx: &mut gpui::TestAppContext) {
+        // The request has a thread of its own.
+        cx.executor().allow_parking();
         let view = cx.new(|cx| ChatView::with_cmds(Err("unset".into()), cx));
         let dir = tempfile::tempdir().unwrap();
         // Nothing listens on port 1, so the turn cannot start.
@@ -2617,13 +2686,21 @@ mod tests {
             view.state.msgs = msgs.clone();
             view.regenerate(cx);
         });
-        cx.run_until_parked();
+        sent(&view, cx);
         view.read_with(cx, |view, _| {
             assert_eq!(view.state.msgs, msgs);
             assert!(view.state.error.is_some());
         });
     }
     use crate::chat_state::ChatMsg;
+
+    /// The request went out, or failed to: a thread of its own says which.
+    fn sent(view: &Entity<ChatView>, cx: &mut gpui::TestAppContext) {
+        while view.read_with(cx, |view, _| view.sending) {
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+    }
 
     fn test_cmds(dir: &std::path::Path) -> ChatCmds {
         ChatCmds {
@@ -2634,6 +2711,8 @@ mod tests {
 
     #[gpui::test]
     async fn send_without_server_sets_error_and_keeps_input(cx: &mut gpui::TestAppContext) {
+        // The request has a thread of its own.
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         // Port 1: the developer's own server may hold the default port.
         std::fs::write(dir.path().join("config.toml"), "port = 1\n").unwrap();
@@ -2643,7 +2722,7 @@ mod tests {
                 .update(cx, |input, cx| input.set_content("hello", cx));
             view.send(cx);
         });
-        cx.run_until_parked();
+        sent(&view, cx);
         view.read_with(cx, |view, cx| {
             assert!(
                 view.state
@@ -2661,6 +2740,8 @@ mod tests {
 
     #[gpui::test]
     async fn a_failed_send_keeps_the_attached_files(cx: &mut gpui::TestAppContext) {
+        // The request has a thread of its own.
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.txt");
         std::fs::write(&file, "hi").unwrap();
@@ -2670,7 +2751,7 @@ mod tests {
             view.attach(vec![file.clone(), file.clone()], cx);
             view.send(cx);
         });
-        cx.run_until_parked();
+        sent(&view, cx);
         view.read_with(cx, |view, _| {
             assert_eq!(view.pending.len(), 1);
             assert!(view.state.error.is_some());
@@ -4656,7 +4737,7 @@ mod ui_tests {
     }
 
     #[gpui::test]
-    fn leaving_the_chat_stops_its_agents_and_new_rules_reach_them(cx: &mut TestAppContext) {
+    fn agents_outlive_a_look_at_another_chat_and_new_rules_reach_them(cx: &mut TestAppContext) {
         let sandbox = Sandbox::new();
         let (view, cx) = open(&sandbox, cx);
         let mut reply = msg(Role::Assistant, "");
@@ -4686,7 +4767,221 @@ mod ui_tests {
         assert!(!watch.stopped(), "its card is on screen");
         view.update(cx, |v, cx| v.new_chat(cx));
         beat(cx);
-        assert!(watch.stopped(), "its accelerator is free again");
+        assert!(!watch.stopped(), "it goes on out of sight");
+        let id = view.read_with(cx, |v, _| v.sessions[0].id.clone());
+        assert!(shown(cx, format!("session-{id}-Working")));
+        // The rules changed here hold there.
+        let asked = std::thread::spawn({
+            let watch = watch.clone();
+            move || watch.ask_for_test("run_command")
+        });
+        while watch.pending().is_none() {}
+        beat(cx);
+        assert!(shown(cx, format!("session-{id}-Needs your OK")));
+        view.update(cx, |v, cx| {
+            v.enabled.approval = crate::tools::Approval::Full;
+            v.keep(cx);
+        });
+        watch.answer(true);
+        asked.join().unwrap();
+        // Deleted, it lets go of its accelerator.
+        click(cx, format!("session-del-{id}"));
+        assert!(watch.stopped());
+        assert!(view.read_with(cx, |v, _| v.away.is_empty()));
+    }
+
+    fn stands(view: &View, at: usize, cx: &mut VisualTestContext) -> Option<&'static str> {
+        view.read_with(cx, |v, _| v.stands(&v.sessions[at].id))
+    }
+
+    #[gpui::test]
+    fn a_chat_left_waiting_for_a_yes_keeps_its_place(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        asks_to_run(&sandbox, "echo hey", false);
+        let (view, cx) = open(&sandbox, cx);
+        view.update(cx, |v, _| v.enabled.shell = true);
+        ask(&view, "first", cx);
+        click(cx, "chat-new");
+        let first = view.read_with(cx, |v, _| v.sessions[0].id.clone());
+        assert!(shown(cx, format!("session-{first}-Needs your OK")));
+        // Another chat asks and is answered meanwhile.
+        ask(&view, "second", cx);
+        click(cx, "call-allow-1-0");
+        settle(cx, |cx| view.read_with(cx, |v, _| v.state.msgs.len() == 3));
+        answered(&view, cx);
+        assert!(view.read_with(cx, |v, _| v.state.msgs[0].content == "second"));
+
+        // Allowed, then left: it ends out of sight.
+        click(cx, format!("session-{first}"));
+        assert!(view.read_with(cx, |v, _| v.away.is_empty() && v.state.msgs.len() == 2));
+        view.update(cx, |v, cx| {
+            v.run_call("c1", cx);
+            v.new_chat(cx);
+        });
+        settle(cx, |cx| stands(&view, 0, cx) == Some("Done"));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty()));
+        click(cx, format!("session-{first}"));
+        view.read_with(cx, |v, _| {
+            let said = v.state.msgs.last().unwrap();
+            assert_eq!(said.content, "All done");
+            assert!(v.away.is_empty() && v.own.claim.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn replies_wait_their_turn_and_the_question_waits_with_them(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        move_chat(&sandbox, Some("alpha,cpu"), cx);
+        let seat = |v: &ChatView, cx: &gpui::App| v.seats(cx);
+        let taken = view.read_with(cx, |v, cx| v.pool.claim(&seat(v, cx), || false).unwrap());
+        let ask = |text: &str, cx: &mut VisualTestContext| {
+            type_in(&view, text, cx);
+            click(cx, "chat-send");
+            cx.run_until_parked();
+        };
+        let typed = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| v.input.read(cx).content().to_string())
+        };
+        ask("never mind", cx);
+        let waits = view.read_with(cx, |v, _| v.waits_for());
+        assert_eq!(waits.as_deref(), Some("Waiting for the CPU…"));
+        // Stopped, it is as if it had not been sent.
+        click(cx, "chat-stop");
+        answered(&view, cx);
+        assert_eq!(typed(cx), "never mind");
+        assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty()
+            && v.state.error.is_none()));
+
+        ask("one", cx);
+        click(cx, "chat-new");
+        assert_eq!(typed(cx), "");
+        let one = view.read_with(cx, |v, _| v.sessions[0].id.clone());
+        assert!(shown(cx, format!("session-{one}-Waiting")));
+        // Back to it: the question is where it was typed.
+        click(cx, format!("session-{one}"));
+        assert_eq!(typed(cx), "one");
+        click(cx, "chat-new");
+        ask("two", cx);
+        drop(taken);
+        settle(cx, |cx| {
+            view.read_with(cx, |v, _| v.state.msgs.len() == 2 && !v.state.busy)
+        });
+        settle(cx, |cx| stands(&view, 0, cx) == Some("Done"));
+        assert_eq!(typed(cx), "");
+        for (at, asked) in ["one", "two"].into_iter().enumerate() {
+            let msgs = view.read_with(cx, |v, _| v.sessions[at].msgs.clone());
+            assert_eq!((msgs.len(), msgs[0].content.as_str()), (2, asked));
+        }
+    }
+
+    #[gpui::test]
+    fn a_chat_that_fails_out_of_sight_says_so_and_keeps_the_question(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        move_chat(&sandbox, Some("alpha,cpu"), cx);
+        let taken = view.read_with(cx, |v, cx| v.pool.claim(&v.seats(cx), || false).unwrap());
+        // One fails before its turn starts, the other once it has.
+        sandbox.serve(|_| (500, "no".into()));
+        type_in(&view, "why", cx);
+        click(cx, "chat-send");
+        click(cx, "chat-new");
+        drop(taken);
+        settle(cx, |cx| stands(&view, 0, cx) == Some("Stopped"));
+        let id = view.read_with(cx, |v, _| v.sessions[0].id.clone());
+        click(cx, format!("session-{id}"));
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.state.msgs[0].content, "why");
+            assert!(v.state.error.is_some() && v.input.read(cx).content().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_stop_just_as_the_reply_begins_still_holds(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        move_chat(&sandbox, Some("alpha,cpu"), cx);
+        type_in(&view, "go", cx);
+        let before = sandbox.requests().len();
+        view.update(cx, |v, cx| v.send(cx));
+        // The reply is on its way, and the view has not heard of it.
+        while sandbox.requests().len() == before {
+            cx.executor().tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        view.update(cx, |v, cx| {
+            assert!(v.sending);
+            v.cancel(cx);
+        });
+        answered(&view, cx);
+        assert!(view.read_with(cx, |v, _| v.own.claim.is_none() && !v.stopping));
+    }
+
+    #[gpui::test]
+    fn a_deleted_chat_gives_up_its_wait(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        move_chat(&sandbox, Some("alpha,cpu"), cx);
+        let taken = view.read_with(cx, |v, cx| v.pool.claim(&v.seats(cx), || false).unwrap());
+        for shown_when_deleted in [false, true] {
+            type_in(&view, "gone", cx);
+            click(cx, "chat-send");
+            let stop = view.read_with(cx, |v, _| v.own.stop.clone());
+            click(cx, "chat-new");
+            let id = view.read_with(cx, |v, _| v.sessions[0].id.clone());
+            if shown_when_deleted {
+                click(cx, format!("session-{id}"));
+            }
+            view.update(cx, |v, cx| v.delete_session(&id, cx));
+            assert!(stop.load(Ordering::SeqCst));
+            view.update(cx, |v, cx| {
+                assert!(v.away.is_empty() && !v.sending && v.sessions.is_empty());
+                v.empty_composer(cx);
+            });
+        }
+        // One that cannot be saved could not be found again: it stops.
+        std::fs::remove_dir_all(sandbox.state().join("sessions")).unwrap();
+        std::fs::write(sandbox.state().join("sessions"), "").unwrap();
+        type_in(&view, "lost", cx);
+        click(cx, "chat-send");
+        let stop = view.read_with(cx, |v, _| v.own.stop.clone());
+        click(cx, "chat-new");
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(view.read_with(cx, |v, _| v.away.is_empty()));
+        drop(taken);
+    }
+
+    #[gpui::test]
+    fn out_of_sight_nothing_is_typed_into_the_terminal(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let mut reply = msg(Role::Assistant, "");
+        reply.calls = vec![crate::chat_state::Call {
+            call: lmkit_core::openai::ToolCall {
+                id: "t".into(),
+                name: terminal::TOOL.into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+            },
+            result: None,
+            running: false,
+        }];
+        set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
+        view.update(cx, |v, cx| {
+            // Even at the level that runs everything.
+            v.enabled.approval = crate::tools::Approval::Full;
+            let key = v.own.key;
+            v.new_chat(cx);
+            v.within(key, cx, |v, cx| v.advance(cx));
+            assert!(v.away[0].state.unanswered() && !v.away[0].at_work());
+            assert_eq!(v.away[0].stands(), "Needs your OK");
+            // It was meant for the terminal that was in front.
+            v.show_terminal(None, cx);
+            assert!(!v.away[0].state.unanswered());
+            // No such chat: nothing happens.
+            v.within(99, cx, ChatView::new_chat);
+            assert_eq!(v.away.len(), 1);
+        });
     }
 
     #[gpui::test]
@@ -5703,12 +5998,19 @@ mod ui_tests {
         let said = view.read_with(cx, |v, _| v.notice.clone()).unwrap();
         assert!(said.starts_with("cannot create "), "{said}");
 
-        // Nothing changes while a reply is written.
+        // A project is kept while a chat is at work in it, on screen or not.
         view.update(cx, |v, cx| {
             v.state.busy = true;
-            v.choose_project(None, cx);
             v.forget_project(outside.path(), cx);
             assert!(v.projects.current.is_some() && v.projects.list.len() == 1);
+            v.choose_project(None, cx);
+            assert!(v.projects.current.is_none() && !v.state.busy);
+            v.forget_project(outside.path(), cx);
+            assert_eq!(v.projects.list.len(), 1);
+            assert!(v.notice.take().unwrap().contains("still at work"));
+            let id = v.sessions[0].id.clone();
+            v.open_session(&id, cx);
+            assert!(v.state.busy && v.folder() == Some(outside.path().into()));
             v.state.busy = false;
             // Forgetting another project leaves this chat alone.
             v.forget_project(home.path(), cx);

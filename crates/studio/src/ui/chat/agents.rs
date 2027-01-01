@@ -239,6 +239,7 @@ impl ChatView {
                     cx.notify();
                     view.forget_agents();
                     view.agents.following = view.at_work()
+                        || view.away.iter().any(|chat| chat.at_work())
                         || view.agents.starting()
                         || view.agents.working().next().is_some();
                     view.agents.following

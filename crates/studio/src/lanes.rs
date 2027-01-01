@@ -240,6 +240,10 @@ struct Room {
     busy: HashSet<Backend>,
     /// Seats of lanes stopped since: an agent that waited must not take one.
     gone: Vec<Seat>,
+    /// Who waits, longest first, and the accelerators that would do.
+    line: Vec<(u64, Vec<Backend>)>,
+    /// The last number given to one who waits.
+    number: u64,
 }
 
 /// Shares the seats between agents, one agent a seat.
@@ -255,19 +259,30 @@ pub struct Claim {
 
 impl Pool {
     /// Take the first free one of `seats`, waiting for one while they are all
-    /// taken. `None` when there is no seat left, or once `stopped`.
+    /// taken. First come, first served. `None` when there is no seat left, or once `stopped`.
     pub fn claim(&self, seats: &[Seat], stopped: impl Fn() -> bool) -> Option<Claim> {
         let (room, freed) = &*self.0;
         let mut taken = room.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.number += 1;
+        let number = taken.number;
+        let wanted = seats.iter().map(|s| s.backend).collect();
+        taken.line.push((number, wanted));
         loop {
             let mut open = seats.iter().filter(|s| !taken.gone.contains(s)).peekable();
-            if open.peek().is_none() || stopped() {
-                return None;
-            }
-            if let Some(seat) = open.find(|s| !taken.busy.contains(&s.backend)) {
-                taken.busy.insert(seat.backend);
-                return Some(Claim {
-                    seat: seat.clone(),
+            let over = open.peek().is_none() || stopped();
+            let free = |seat: &&Seat| {
+                let mut before = taken.line.iter().take_while(|(n, _)| *n != number);
+                !taken.busy.contains(&seat.backend)
+                    && !before.any(|(_, wanted)| wanted.contains(&seat.backend))
+            };
+            let seat = open.find(free).filter(|_| !over).cloned();
+            if over || seat.is_some() {
+                taken.line.retain(|(n, _)| *n != number);
+                taken.busy.extend(seat.as_ref().map(|s| s.backend));
+                // The next in line may have waited for this one only.
+                freed.notify_all();
+                return seat.map(|seat| Claim {
+                    seat,
                     pool: self.clone(),
                 });
             }
@@ -360,6 +375,38 @@ mod tests {
         assert!(pool.claim(only, || false).is_none());
         pool.moved(None, Some(&npu));
         assert!(pool.claim(only, || false).is_some(), "it is back");
+    }
+
+    #[test]
+    fn those_who_wait_go_in_the_order_they_came() {
+        let pool = Pool::default();
+        let seat = |backend| Seat {
+            backend,
+            host: "h".into(),
+            port: 1,
+            spec: "m".into(),
+        };
+        let (npu, gpu) = (seat(Backend::Npu), seat(Backend::Gpu));
+        let first = pool.claim(std::slice::from_ref(&npu), || false).unwrap();
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for n in 0..4 {
+                let (pool, npu, order) = (&pool, &npu, &order);
+                scope.spawn(move || {
+                    // The second gives up, and holds no one back.
+                    let claim = pool.claim(std::slice::from_ref(npu), || n == 1);
+                    order.lock().unwrap().extend(claim.map(|_| n));
+                });
+                while pool.0.0.lock().unwrap().number < n + 2 {
+                    std::thread::yield_now();
+                }
+            }
+            // No one waits for the GPU.
+            assert!(pool.claim(&[npu.clone(), gpu], || false).is_some());
+            drop(first);
+        });
+        assert_eq!(*order.lock().unwrap(), [0, 2, 3]);
+        assert!(pool.0.0.lock().unwrap().line.is_empty());
     }
 
     #[test]
