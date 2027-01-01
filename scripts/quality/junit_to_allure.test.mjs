@@ -48,8 +48,8 @@ const EDGE_FIXTURE = `<?xml version="1.0" encoding="UTF-8"?>
 </testsuite>
 `;
 
-function run(junit, outDir) {
-  return execFileSync(process.execPath, [SCRIPT, junit, outDir], {
+function run(junit, outDir, ...extra) {
+  return execFileSync(process.execPath, [SCRIPT, junit, outDir, ...extra], {
     encoding: "utf8",
   });
 }
@@ -185,4 +185,16 @@ test("malformed XML: exits 1 with an error message, no stack trace", (t) => {
   assert.equal(r.status, 1, "non-zero exit on malformed XML");
   assert.match(r.stderr, /error: cannot parse .*junit\.xml: unterminated CDATA/);
   assert.doesNotMatch(r.stderr + r.stdout, /at \S+\.mjs:\d+/, "no stack trace");
+});
+
+test("the same test on two platforms is two tests", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "junit-allure-platform-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const junit = join(dir, "junit.xml");
+  writeFileSync(junit, FIXTURE);
+  for (const os of ["macOS", "Linux"]) run(junit, join(dir, "out"), os);
+  const all = results(join(dir, "out"));
+  assert.equal(new Set(all.map((r) => r.historyId)).size, 6);
+  const parents = all.map((r) => r.labels.find((l) => l.name === "parentSuite").value);
+  assert.deepEqual([...new Set(parents)].sort(), ["tests on Linux", "tests on macOS"]);
 });

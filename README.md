@@ -578,10 +578,13 @@ fuzz — in the spirit of a RetroBoard-style estate:
   `xvfb-run` on Linux) on all three OSes, with the same coverage gate for the
   Studio on macOS.
 - **Post-gate reports** — after every CI run on main, the
-  [Reports workflow](.github/workflows/reports.yml) re-runs the test suite
-  and a mutation analysis against that exact commit and publishes an
-  [Allure report](https://maoudia.github.io/litertlm-tools/) to GitHub Pages
-  — unit and mutation results in one place. Mutation analysis is
+  [Reports workflow](.github/workflows/reports.yml) publishes everything in one
+  [Allure report](https://maoudia.github.io/litertlm-tools/) on GitHub Pages:
+  the tests on macOS, Linux and Windows, the coverage of each file (and
+  [line by line](https://maoudia.github.io/litertlm-tools/coverage/)), the
+  mutants, and the last CI, security, fuzz and mutation runs. A mutant that
+  survived is shown as failed; one that hung the tests, or a job that did not
+  finish, as broken. Mutation analysis is
   `cargo-mutants` on the whole project. `lmkit-core` runs on Ubuntu and
   Windows (so each platform's `#[cfg]` code is compiled somewhere) and the
   merged score is ratcheted against `.quality/mutation-floor.json` (**1.0**);
