@@ -6530,7 +6530,8 @@ mod ui_tests {
         // From the screen too; a command that then works takes the offer away.
         ran("false", "", 1);
         redraw(cx);
-        // Nothing is asked while an answer comes.
+        // Nothing is asked while an answer comes. The real one is over first.
+        answered(&view, cx);
         for (busy, sending) in [(true, false), (false, true), (false, false)] {
             let was = view.update(cx, |v, _| {
                 let was = (v.state.busy, v.sending);
@@ -6541,7 +6542,6 @@ mod ui_tests {
             assert_eq!(shown(cx, "off:term-explain-1"), busy || sending);
             view.update(cx, |v, _| (v.state.busy, v.sending) = was);
         }
-        answered(&view, cx);
         click(cx, "term-part-screen");
         click(cx, "term-failed-explain");
         settle(cx, |cx| view.read_with(cx, |v, _| !v.sending));
