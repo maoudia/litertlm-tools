@@ -1030,10 +1030,9 @@ impl ChatView {
             panel = panel.child(menu_hint("No server added yet.", theme));
         }
         if !self.importable.is_empty() {
-            panel = panel.child(menu_hint(
-                format!("{} more set up in other apps.", self.importable.len()),
-                theme,
-            ));
+            let more = format!("{} more set up in other apps.", self.importable.len());
+            panel = panel
+                .child(menu_hint(more, theme).children(widgets::mark(true, "mcp-more".into())));
         }
         panel.child(div().flex().px_2().child(widgets::button(
             "mcp-manage",

@@ -5781,6 +5781,20 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn the_server_menu_says_how_many_other_apps_have(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        click(cx, "chip-mcp");
+        assert!(!shown(cx, "mcp-more"), "none to tell of");
+        view.update(cx, |v, cx| {
+            v.importable = vec![stand_in("other")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(shown(cx, "mcp-more"));
+    }
+
+    #[gpui::test]
     fn the_rail_shows_each_exchange_and_goes_to_it(cx: &mut TestAppContext) {
         let sandbox = Sandbox::new();
         let (view, cx) = open(&sandbox, cx);

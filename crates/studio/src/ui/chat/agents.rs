@@ -1030,6 +1030,7 @@ mod tests {
         assert_eq!(place(&watch), "stopping…");
         assert_eq!([1, 2].map(counted), ["1 step", "2 steps"]);
         assert_eq!(took(Duration::from_secs(59)), "59 s");
+        assert_eq!(took(Duration::from_secs(60)), "1 min 0 s");
         assert_eq!(took(Duration::from_secs(125)), "2 min 5 s");
         assert!(answer_id(0) >= ANSWERS && answer_id(2) == answer_id(1) + 1);
     }
