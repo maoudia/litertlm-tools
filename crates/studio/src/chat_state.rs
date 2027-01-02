@@ -291,6 +291,18 @@ mod tests {
         let state = reduce(reduce(state, &token), &thought);
         assert_eq!(state.msgs.len(), 2);
         assert_eq!(state.msgs[1].thought, "hmm");
+        // After its calls, what it thinks belongs to the next reply.
+        let call = ToolCall {
+            id: "c".into(),
+            name: "sh".into(),
+            arguments: "{}".into(),
+        };
+        let calls = ChatEvent::Calls {
+            turn: 1,
+            calls: vec![call],
+        };
+        let state = reduce(reduce(state, &calls), &thought);
+        assert_eq!(state.msgs.len(), 3);
     }
 
     #[test]

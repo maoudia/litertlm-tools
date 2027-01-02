@@ -969,7 +969,11 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();
         drop(closed);
-        assert!(run(&config(port, 8192), &context, Job::Builder, "x").is_err());
+        // One token asked of a window of two.
+        let config = config(port, 2);
+        assert!(run(&config, &context, Job::Builder, "x").is_err());
+        let steps = config.watch.steps();
+        assert!(steps.iter().any(|s| s.text.contains("50% full")));
     }
 
     #[test]
@@ -986,7 +990,23 @@ mod tests {
         )
         .unwrap();
         assert!(answer.starts_with("[stopped early"), "{answer}");
-        assert!(!seen.lock().unwrap()[0].contains(r#""tools""#));
+        let seen = seen.lock().unwrap();
+        assert!(!seen[0].contains(r#""tools""#));
+        assert!(!seen[0].contains("Answer now"), "it had no tools to leave");
+    }
+
+    #[test]
+    fn what_it_wrote_and_read_adds_up_when_the_server_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x".repeat(20)).unwrap();
+        let context = context(dir.path(), tools::Approval::Reads);
+        // 100 tokens asked, 10 written and 10 read: far from the 800 allowed.
+        let wrote = says("twenty characters ok").replace("data: [DONE]\n\n", "");
+        let (port, seen) = serve(vec![(wrote + ASKS_FOR_A_FILE).leak(), ANSWERS]);
+        let task = "y".repeat(200);
+        let answer = run(&config(port, 1000), &context, Job::Builder, &task).unwrap();
+        assert_eq!(answer, "it says hello");
+        assert!(seen.lock().unwrap()[1].contains("twenty characters ok"));
     }
 
     #[test]

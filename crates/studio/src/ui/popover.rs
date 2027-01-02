@@ -645,6 +645,11 @@ mod tests {
     #[test]
     fn the_numbers_and_words_of_the_panel() {
         assert_eq!((dimmed(true), dimmed(false)), (1., 0.45));
+        // Its corners are round: what is behind them shows.
+        assert_eq!(
+            panel_window(point(px(0.), px(0.)), 1).window_background,
+            gpui::WindowBackgroundAppearance::Transparent
+        );
         assert_eq!(
             (known_total(Some(0)), known_total(Some(5))),
             (None, Some(5))

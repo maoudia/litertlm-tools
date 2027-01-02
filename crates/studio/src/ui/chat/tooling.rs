@@ -68,6 +68,32 @@ pub(super) fn asked(name: &str, arguments: &str) -> String {
         .unwrap_or_else(|| arguments.to_string())
 }
 
+/// Where a call stands.
+fn status(c: &Call, asking: bool) -> &'static str {
+    match &c.result {
+        Some(r) if r == REFUSED => "refused",
+        Some(r) if r.starts_with("Error:") => "failed",
+        Some(_) => "done",
+        None if c.running => "running…",
+        None if asking => "wants to run",
+        None => "not run",
+    }
+}
+
+/// The status in words. What went well needs none, and what runs has the
+/// spinner.
+fn word(status: &'static str) -> Option<&'static str> {
+    (!["done", "running…"].contains(&status)).then_some(status)
+}
+
+/// The tool `name`, with the machine a shell command would reach.
+fn on_machine(name: &str, machine: Option<&str>) -> String {
+    match machine {
+        Some(machine) if name == super::terminal::TOOL => format!("{name} on {machine}"),
+        _ => name.to_string(),
+    }
+}
+
 /// What "Always allow" would cover: this exact command, writes to this one
 /// file, or else the tool. A terminal command is tied to `machine`, the one
 /// its terminal is on.
@@ -97,6 +123,14 @@ fn covers(name: &str) -> &'static str {
 /// How a chat-bar switch looks with `n` things on.
 fn lit(n: usize) -> Kind {
     if n == 0 { Kind::Plain } else { Kind::Tinted }
+}
+
+/// The number on such a switch: nothing says "none".
+fn digits(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => n.to_string(),
+    }
 }
 
 /// What the model is told when the user says no.
@@ -653,27 +687,13 @@ impl ChatView {
             .enumerate()
             .flat_map(|(i, c)| {
                 let asking = waiting && c.waits();
-                let status = match &c.result {
-                    Some(r) if r == REFUSED => "refused",
-                    Some(r) if r.starts_with("Error:") => "failed",
-                    Some(_) => "done",
-                    None if c.running => "running…",
-                    None if asking => "wants to run",
-                    None => "not run",
-                };
+                let status = status(c, asking);
                 let id = c.call.id.clone();
                 let refuse = id.clone();
                 let (icon, phrase) = tools::phrase(&c.call);
-                let agent = c.call.name == crate::agent::TOOL;
+                let strong = asking || c.call.name == crate::agent::TOOL;
                 let watch = self.helpers.get(&c.call.id);
                 let time = watch.and_then(|w| w.0.time()).map(super::agents::took);
-                // Say which machine a shell command would reach.
-                let name = match self.session.as_ref() {
-                    Some(session) if c.call.name == super::terminal::TOOL && asking => {
-                        format!("{} on {}", c.call.name, session.name)
-                    }
-                    _ => c.call.name.clone(),
-                };
                 let page = written_page(c).map(|(file, html)| {
                     // Block ids no reply reaches.
                     let id = block_id(at, 900 + i);
@@ -697,10 +717,15 @@ impl ChatView {
                     .child(
                         widgets::activity(
                             icon,
-                            if asking { name } else { phrase },
-                            asking || agent,
+                            if asking {
+                                on_machine(&c.call.name, self.machine())
+                            } else {
+                                phrase
+                            },
+                            strong,
                             theme,
                         )
+                        .children(widgets::mark(strong, format!("on:call-{at}-{i}")))
                         .id(format!("call-open-{at}-{i}"))
                         .debug_selector(move || format!("call-open-{at}-{i}"))
                         .cursor_pointer()
@@ -716,11 +741,7 @@ impl ChatView {
                                     "failed" => theme.danger,
                                     _ => theme.muted,
                                 })
-                                // What went well needs no word, and what
-                                // runs has the spinner.
-                                .children(
-                                    (!["done", "running…"].contains(&status)).then_some(status),
-                                ),
+                                .children(word(status)),
                         )
                         .children(
                             c.running
@@ -1180,11 +1201,7 @@ impl ChatView {
                 id,
                 icon,
                 tip,
-                if on > 0 {
-                    on.to_string()
-                } else {
-                    String::new()
-                },
+                digits(on),
                 lit(on),
                 false,
                 theme,
@@ -1199,6 +1216,16 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_command_names_its_machine() {
+        use super::super::terminal::TOOL;
+        assert_eq!(on_machine(TOOL, Some("box")), format!("{TOOL} on box"));
+        assert_eq!(on_machine(TOOL, None), TOOL);
+        assert_eq!(on_machine("read_file", Some("box")), "read_file");
+        assert_eq!((word("done"), word("failed")), (None, Some("failed")));
+        assert_eq!((digits(0), digits(2)), (String::new(), "2".into()));
+    }
 
     #[test]
     fn always_allow_is_as_narrow_as_the_harm_it_could_do() {

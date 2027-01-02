@@ -162,7 +162,7 @@ fn redraw(seed: u64, roll: u64) -> u64 {
     [0, 1, 2, 3]
         .map(|row| {
             let place = 6u64.pow(row);
-            let next = (seed / place % 6 + 1 + roll / 5u64.pow(row) % 5) % 6;
+            let next = (seed / place + 1 + roll / 5u64.pow(row) % 5) % 6;
             next * place
         })
         .iter()
@@ -1281,6 +1281,15 @@ pub(crate) struct Previews {
     covered: bool,
 }
 
+/// The icon of the button that switches a block, and what it does.
+fn flip_look(shown: bool, folds: bool) -> (&'static str, &'static str) {
+    match (shown, folds) {
+        (true, true) => ("close", "Hide the page"),
+        (true, false) => ("code", "Show the code"),
+        (false, _) => ("globe", "Show the page"),
+    }
+}
+
 /// Switch a block between its HTML and the page.
 fn flip_button(
     at: usize,
@@ -1289,13 +1298,7 @@ fn flip_button(
     view: WeakEntity<ChatView>,
     theme: &Theme,
 ) -> impl IntoElement {
-    let (icon, tip) = if shown && folds {
-        ("close", "Hide the page")
-    } else if shown {
-        ("code", "Show the code")
-    } else {
-        ("globe", "Show the page")
-    };
+    let (icon, tip) = flip_look(shown, folds);
     widgets::icon_button(
         format!("code-flip-{at}"),
         icon,
@@ -1573,18 +1576,9 @@ fn turn(
             );
     }
     let content = m.content;
-    let (tokens, thinks) = (
-        m.usage.as_ref().map(|u| u.reasoning_tokens),
-        m.usage.is_none(),
-    );
-    let thoughts = match (tokens, m.thought.lines().rfind(|l| !l.trim().is_empty())) {
-        (Some(n), line) => {
-            (thought(n) || line.is_some()).then(|| format!("Thought for {n} tokens"))
-        }
-        // Its last line, live, for as long as it says nothing else.
-        (None, Some(line)) if content.is_empty() => Some(markdown::line(line)),
-        (None, line) => line.map(|_| "Thought".into()),
-    };
+    let thinks = m.usage.is_none();
+    let tokens = m.usage.as_ref().map(|u| u.reasoning_tokens);
+    let thoughts = thinking_line(tokens, &m.thought, content.is_empty());
     row.map(|this| {
         if first {
             this.child(gpui::img(widgets::APP_ICON).size(px(26.)).flex_none())
@@ -1642,6 +1636,7 @@ fn turn(
                 // and one that thinks shows it above.
                 (cards.is_empty() && !thinks).then(|| {
                     div()
+                        .debug_selector(move || format!("chat-silent-{i}"))
                         .text_color(theme.muted)
                         .child("Only thinking, no answer.")
                 })
@@ -2614,6 +2609,18 @@ fn thought(tokens: u64) -> bool {
     tokens > 0
 }
 
+/// What is said of the thinking behind a reply; `tokens` once it is over.
+fn thinking_line(tokens: Option<u64>, text: &str, silent: bool) -> Option<String> {
+    match (tokens, text.lines().rfind(|l| !l.trim().is_empty())) {
+        (Some(n), line) => {
+            (thought(n) || line.is_some()).then(|| format!("Thought for {n} tokens"))
+        }
+        // Its last line, live, for as long as it says nothing else.
+        (None, Some(line)) if silent => Some(markdown::line(line)),
+        (None, line) => line.map(|_| "Thought".into()),
+    }
+}
+
 fn spent(prompt: u64, reply: u64) -> u64 {
     prompt + reply
 }
@@ -3335,6 +3342,8 @@ mod ui_tests {
         });
         view.update(cx, |v, cx| v.open_session(&about, cx));
         assert_eq!(view.read_with(cx, |v, _| v.folder()), Some(app.clone()));
+        let kept = || Projects::load(&sandbox.state()).current;
+        assert_eq!(kept(), Some(app.clone()), "also for the next start");
         view.update(cx, |v, cx| v.open_session(&loose, cx));
         assert_eq!(
             view.read_with(cx, |v, _| v.folder()),
@@ -3699,9 +3708,13 @@ mod ui_tests {
         // An empty reply says whether it is still coming.
         let mut silent = msg(Role::Assistant, "");
         set_msgs(&view, vec![silent.clone()], cx);
+        assert!(!shown(cx, "chat-silent-0"));
         silent.usage = Some(Default::default());
+        set_msgs(&view, vec![silent.clone()], cx);
+        assert!(shown(cx, "chat-copy-0") && shown(cx, "chat-silent-0"));
+        silent.calls = vec![tool_call("a", "read_file", Some("body"))];
         set_msgs(&view, vec![silent], cx);
-        assert!(shown(cx, "chat-copy-0"));
+        assert!(!shown(cx, "chat-silent-0"), "its call says enough");
     }
 
     /// Accept the save dialog with the name it suggests.
@@ -3814,6 +3827,7 @@ mod ui_tests {
         );
         assert!(request.contains(r#""role":"system""#), "{request}");
         click(cx, "chat-think");
+        assert!(shown(cx, "on:think-Full") && !shown(cx, "on:think-Off"));
         click(cx, "think-Off");
         click(cx, "chat-add");
         click(cx, "chat-preset");
@@ -3983,11 +3997,24 @@ mod ui_tests {
             call("write_file", "notes.txt", "Wrote 11 bytes"),
             call("write_file", "no.html", "Error: denied"),
             call("read_file", "read.htm", "<h1>Hi</h1>"),
+            call("write_file", "b.html", "Wrote 11 bytes to /tmp/site/b.html"),
         ];
         let msgs = vec![wrote, msg(Role::Assistant, "Saved.")];
         set_msgs(&view, msgs.clone(), cx);
         assert!(shown(cx, "inline-900") && shown(cx, "call-0-0"));
         assert!(!shown(cx, "inline-901") && !shown(cx, "inline-902") && !shown(cx, "inline-903"));
+        assert!(shown(cx, "inline-904"), "each page has an id of its own");
+        // While the model is at it, the page waits.
+        let busy = |busy, cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| {
+                v.state.busy = busy;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        busy(true, cx);
+        assert!(!shown(cx, "inline-900"));
+        busy(false, cx);
         click(cx, "code-reveal-900");
         assert_eq!(cx.cx.opened_url().unwrap(), "file:///tmp/site/cv.HTML");
         click(cx, "code-flip-900");
@@ -4123,6 +4150,11 @@ mod ui_tests {
         settle(cx, |_| session.reports().len() == ran + 2);
 
         // The last commands go with the next message until left out.
+        set_msgs(&view, Vec::new(), cx);
+        type_in(&view, "what happened?", cx);
+        click(cx, "chat-send");
+        answered(&view, cx);
+        assert!(sandbox.requests().last().unwrap().contains("$ echo kept"));
         let told = view.read_with(cx, |v, _| v.terminal_context()).unwrap();
         assert!(told.contains("$ echo kept\n"), "{told}");
         assert!(told.contains("on this computer"), "{told}");
@@ -4578,6 +4610,75 @@ mod ui_tests {
         });
     }
 
+    fn tool_call(id: &str, name: &str, result: Option<&str>) -> crate::chat_state::Call {
+        crate::chat_state::Call {
+            call: lmkit_core::openai::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+            result: result.map(Into::into),
+            running: false,
+        }
+    }
+
+    #[gpui::test]
+    fn each_call_says_where_it_stands(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let mut reply = msg(Role::Assistant, "");
+        reply.calls = vec![
+            tool_call("a", "read_file", Some("The user refused this call.")),
+            tool_call("b", "read_file", Some("Error: no such file")),
+            tool_call("c", "read_file", Some("body")),
+            tool_call("d", "read_file", None),
+            tool_call("e", terminal::TOOL, None),
+            tool_call("f", crate::agent::TOOL, Some("found")),
+        ];
+        reply.calls[3].running = true;
+        let msgs = vec![msg(Role::User, "go"), reply];
+        set_msgs(&view, msgs.clone(), cx);
+        for (i, status) in [
+            "refused",
+            "failed",
+            "done",
+            "running…",
+            "wants to run",
+            "done",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(shown(cx, format!("status-1-{i}-{status}")), "{status}");
+            // What waits and what an agent does stand out.
+            assert_eq!(shown(cx, format!("on:call-1-{i}")), i > 3, "{i}");
+        }
+        // Without a terminal there is no machine to allow it on for good.
+        assert!(shown(cx, "call-allow-1-4") && !shown(cx, "call-always-1-4"));
+        let mut later = msgs;
+        later.push(msg(Role::User, "never mind"));
+        set_msgs(&view, later, cx);
+        assert!(shown(cx, "status-1-4-not run"));
+    }
+
+    #[gpui::test]
+    fn files_waiting_in_the_composer_stay_out_of_what_tools_answer(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        asks_to_run(&sandbox, "echo hey", false);
+        let (view, cx) = open(&sandbox, cx);
+        view.update(cx, |v, _| v.enabled.shell = true);
+        ask(&view, "go", cx);
+        // Not there: sending it would fail.
+        let file = Attachment::new(sandbox.dir.path().join("none.txt"));
+        view.update(cx, |v, _| v.pending = vec![file]);
+        click(cx, "call-allow-1-0");
+        settle(cx, |cx| view.read_with(cx, |v, _| v.state.msgs.len() == 3));
+        answered(&view, cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.pending.len(), &v.state.error), (1, &None));
+        });
+    }
+
     fn result_of(view: &View, at: usize, cx: &mut VisualTestContext) -> Option<String> {
         view.read_with(cx, |v, _| {
             v.state.msgs.get(at)?.calls.first()?.result.clone()
@@ -4682,7 +4783,9 @@ mod ui_tests {
             v.state.msgs[2].calls[0].running = false;
             v.state.msgs[2].calls[0].result = Some("found".into());
             v.state.busy = true;
+            v.helpers.insert("gone".into(), Default::default());
             v.forget_agents();
+            assert!(!v.helpers.contains_key("gone"));
             v.clock_out();
             assert!(v.work[&0].1.is_none(), "not over yet");
             cx.notify();
@@ -4879,7 +4982,7 @@ mod ui_tests {
         });
         settle(cx, |cx| stands(&view, 0, cx) == Some("Done"));
         cx.run_until_parked();
-        assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty()));
+        assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty() && !v.away[0].going()));
         click(cx, format!("session-{first}"));
         view.read_with(cx, |v, _| {
             let said = v.state.msgs.last().unwrap();
@@ -4922,6 +5025,12 @@ mod ui_tests {
         assert_eq!(saved, [file], "with its files");
         let one = view.read_with(cx, |v, _| v.sessions[0].id.clone());
         assert!(shown(cx, format!("session-{one}-Waiting")));
+        // What was being written meanwhile is not lost to it.
+        type_in(&view, "half written", cx);
+        view.update(cx, |v, cx| assert!(v.come_back(&one, cx)));
+        assert_eq!(typed(cx), "half written");
+        type_in(&view, "", cx);
+        click(cx, "chat-new");
         // Back to it: the question is where it was typed.
         click(cx, format!("session-{one}"));
         assert_eq!(typed(cx), "one");
@@ -5038,6 +5147,10 @@ mod ui_tests {
             v.within(key, cx, |v, cx| v.advance(cx));
             assert!(v.away[0].state.unanswered() && !v.away[0].at_work());
             assert_eq!(v.away[0].stands(), "Needs your OK");
+            // While more of the reply comes, there is nothing to answer yet.
+            v.away[0].state.busy = true;
+            assert_eq!(v.away[0].stands(), "Working");
+            v.away[0].state.busy = false;
             // It was meant for the terminal that was in front.
             v.show_terminal(None, cx);
             assert!(!v.away[0].state.unanswered());
@@ -5495,6 +5608,10 @@ mod ui_tests {
         click(cx, "chat-tools");
         click(cx, "tool-agents");
         assert!(shown(cx, "on:tool-agents"));
+        view.update(cx, |v, _| {
+            v.enabled.shell = true;
+            assert_eq!(v.tool_count(), 2);
+        });
         click(cx, "menu-close");
         ask(&view, "go", cx);
         assert!(sandbox.requests().last().unwrap().contains("run_agent"));
@@ -5576,6 +5693,16 @@ mod ui_tests {
         answered(&view, cx);
         view.read_with(cx, |v, _| {
             assert!(v.state.msgs[1].content.starts_with("Early. Hello"));
+            assert!(v.work.contains_key(&0), "timed from its question");
+        });
+        // With nothing on its way, what belongs to no turn is let go.
+        view.update(cx, |v, cx| {
+            let stray = ChatEvent::Token {
+                turn: 99,
+                text: "x".into(),
+            };
+            v.on_event(stray, cx);
+            assert!(v.early.is_empty());
         });
     }
 
@@ -5760,7 +5887,7 @@ mod ui_tests {
         let sandbox = Sandbox::new();
         let (view, cx) = open(&sandbox, cx);
         let mut reply = msg(Role::Assistant, "answer");
-        reply.thought = "first I weigh it".into();
+        reply.thought = "first I weigh it\n\n```\nplan\n```".into();
         reply.usage = Some(crate::stats::Record {
             reasoning_tokens: 4,
             ..Default::default()
@@ -5770,6 +5897,8 @@ mod ui_tests {
         assert!(!shown(cx, "chat-thought-text-1"));
         click(cx, "chat-thought-1");
         assert!(shown(cx, "chat-thought-text-1"));
+        click(cx, format!("code-copy-{}", block_id(THOUGHTS + 1, 1)));
+        assert_eq!(clipboard(cx), "plan");
         click(cx, "chat-thought-1");
         assert!(!shown(cx, "chat-thought-text-1"));
     }
@@ -5856,6 +5985,7 @@ mod ui_tests {
         click(cx, "tool-shell");
         // The dangerous level is drawn as such before it is stepped back from.
         click(cx, "approval-Full auto");
+        assert!(shown(cx, "on:approval-Full auto") && !shown(cx, "on:approval-Auto"));
         click(cx, "approval-Auto");
         click(cx, "menu-close");
         type_in(&view, "loop", cx);
@@ -7053,7 +7183,13 @@ mod ui_tests {
             let again = starters(redraw(last, roll));
             assert!(starters(last).iter().zip(again).all(|(a, b)| *a != b));
         }
-        assert!(now_seed() > 0);
+        // Each row takes its own digit of the roll: 1, 2, 3 and 4 here.
+        let roll = 1 + 2 * 5 + 3 * 25 + 4 * 125;
+        assert_eq!(
+            starters(redraw(0, roll)),
+            [2, 3, 4, 5].map(|n| STARTERS[n - 2][n])
+        );
+        assert!(now_seed() > 1);
     }
 
     #[test]
@@ -7065,6 +7201,15 @@ mod ui_tests {
         assert!(opens_below(Some(1), 1, 2));
         assert!(!opens_below(Some(0), 0, 2) && !opens_below(None, 1, 2));
         assert!(thought(1) && !thought(0));
+        let line = |tokens, text, silent| thinking_line(tokens, text, silent).unwrap_or_default();
+        assert_eq!(line(Some(4), "", true), "Thought for 4 tokens");
+        assert_eq!(line(Some(0), "a", false), "Thought for 0 tokens");
+        assert_eq!(line(Some(0), "", true), "");
+        assert_eq!(line(None, "a\nb\n\n", true), "b");
+        assert_eq!(line(None, "a\nb", false), "Thought");
+        assert_eq!(flip_look(true, true).0, "close");
+        assert_eq!(flip_look(true, false).0, "code");
+        assert_eq!(flip_look(false, true).0, "globe");
         assert_eq!(spent(5, 7), 12);
         assert_eq!((on(0).as_str(), on(2).as_str()), ("off", "2 on"));
         assert!(asked_twice(

@@ -1,7 +1,8 @@
 # What no test can observe. Each line needs its reason.
 
 # Menu bar plumbing: it needs a real status bar, and coverage leaves it out too.
-exclude_globs = ["crates/studio/src/ui/tray.rs"]
+# The web view: it needs a real window, and the tests leave it out of the build.
+exclude_globs = ["crates/studio/src/ui/tray.rs", "crates/studio/src/ui/webview.rs"]
 
 exclude_re = [
     # Helpers of the tests themselves.
@@ -13,4 +14,13 @@ exclude_re = [
     # nor what was painted after the text.
     "delete ! in <impl Element for TextElement>::paint",
     "replace \\+ with - in <impl Element for TextElement>::paint",
+    # Nor colours, hairlines and spacing.
+    "replace < with .* in code_body$",
+    "replace [+*] with .* in reply$",
+    "delete - in turn$",
+    "replace == with != in build_button$",
+    "replace > with .* in list$",
+    "delete ! in <impl Render for TextInput>::render$",
+    "delete match arm \"(wants to run|failed)\" in ChatView::call_cards$",
+    "delete match arm Approval::(Full|Auto) in ChatView::tools_menu$",
 ]
