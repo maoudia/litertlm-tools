@@ -63,7 +63,7 @@ impl Record {
     /// When the reply was made, as a wall-clock time in `zone`.
     pub fn clock(&self, zone: jiff::tz::TimeZone) -> Option<String> {
         let at = jiff::Timestamp::from_second(i64::try_from(self.at).ok()?).ok()?;
-        (self.at > 0).then(|| at.to_zoned(zone).strftime("%H:%M").to_string())
+        (self.at > 0).then(|| at.to_zoned_datetime(zone).strftime("%H:%M").to_string())
     }
 
     pub fn summary(&self) -> String {

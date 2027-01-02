@@ -184,7 +184,7 @@ impl Entry {
             return String::new();
         };
         let mark = if self.exact { "" } else { "≈ " };
-        let text = at.to_zoned(zone.clone()).map_or_else(
+        let text = at.to_zoned_datetime(zone.clone()).map_or_else(
             |_| at.to_string(),
             |at| at.strftime("%d %b %Y %H:%M:%S %Z").to_string(),
         );

@@ -166,7 +166,7 @@ impl LogView {
     /// Lines matching the search and the range, at any level, oldest first.
     fn found(&self, cx: &gpui::App) -> Vec<Entry> {
         let needle = self.needle_input.read(cx).content().to_string();
-        let now = jiff::Zoned::now().datetime();
+        let now = jiff::ZonedDateTime::now().datetime();
         let since = self.range.since(now);
         let mut all = parse(&self.raw);
         all.retain(|e| e.matches(&needle) && since.is_none_or(|from| e.at >= Some(from)));
