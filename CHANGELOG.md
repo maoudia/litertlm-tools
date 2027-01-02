@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.0](https://github.com/maoudia/litertlm-tools/compare/v0.9.0...v0.10.0) (2027-01-01)
+
+
+### Features
+
+* **studio:** agents take the NPU first, and the CPU only when started by hand ([#44](https://github.com/maoudia/litertlm-tools/issues/44)) ([7e92ad1](https://github.com/maoudia/litertlm-tools/commit/7e92ad166645e1d832b1754e75397227d66891ea))
+* **studio:** chats go on while another one is open ([#47](https://github.com/maoudia/litertlm-tools/issues/47)) ([54b70e1](https://github.com/maoudia/litertlm-tools/commit/54b70e1c0f8fc6437a3291784cfe58fb95cef615))
+
+
+### Bug Fixes
+
+* **studio:** agents use the whole context window of their model ([#43](https://github.com/maoudia/litertlm-tools/issues/43)) ([5db0cd5](https://github.com/maoudia/litertlm-tools/commit/5db0cd5d005455737f2364cd97f31ba3bcc1b1dc))
+
 ## [0.9.0](https://github.com/maoudia/litertlm-tools/compare/v0.8.0...v0.9.0) (2026-12-27)
 
 
