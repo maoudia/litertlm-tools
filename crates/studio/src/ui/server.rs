@@ -640,10 +640,10 @@ impl ServerView {
             .child(widgets::button(
                 if running { "stop" } else { "start" },
                 Some(if running { "stop" } else { "play" }),
-                match running {
-                    true if self.servers.len() > 1 => "Stop all",
-                    true => "Stop",
-                    false => "Start",
+                match (running, self.servers.len()) {
+                    (true, 0 | 1) => "Stop",
+                    (true, _) => "Stop all",
+                    (false, _) => "Start",
                 },
                 if running { Kind::Danger } else { Kind::Primary },
                 self.busy,
@@ -903,8 +903,11 @@ impl ServerView {
                     theme,
                 ))
         });
-        let per_model =
-            (!shown.is_empty()).then(|| widgets::list(per_model, theme).into_any_element());
+        let per_model = (!shown.is_empty()).then(|| {
+            widgets::list(per_model, theme)
+                .debug_selector(|| "stats-models".to_string())
+                .into_any_element()
+        });
 
         let mut page = vec![
             widgets::section(
@@ -1608,9 +1611,11 @@ mod ui_tests {
         click(cx, "All time");
         assert!(view.read_with(cx, |v, _| !v.confirm_clear));
         std::fs::remove_file(&file).unwrap();
+        assert!(shown(cx, "stats-models"));
         click(cx, "stats-clear");
         click(cx, "stats-clear");
         assert!(view.read_with(cx, |v, _| v.records.is_empty() && v.error.is_none()));
+        assert!(!shown(cx, "stats-models"));
         view.update(cx, |v, cx| {
             std::fs::create_dir(&file).unwrap();
             v.confirm_clear = true;

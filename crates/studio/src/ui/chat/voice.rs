@@ -111,12 +111,9 @@ impl ChatView {
             return None;
         }
         let choice = |id: Option<String>, selector: String, label: String| {
-            let kind = if self.voice_model == id {
-                Kind::Tinted
-            } else {
-                Kind::Plain
-            };
-            let mark = widgets::mark(self.voice_model == id, format!("on:{selector}"));
+            let on = self.voice_model == id;
+            let kind = if on { Kind::Tinted } else { Kind::Plain };
+            let mark = widgets::mark(on, format!("on:{selector}"));
             div().children(mark).child(widgets::button(
                 selector,
                 None,

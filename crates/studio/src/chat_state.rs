@@ -25,6 +25,13 @@ pub struct Call {
     pub running: bool,
 }
 
+impl Call {
+    /// Not run, not refused, and not under way.
+    pub fn waits(&self) -> bool {
+        self.result.is_none() && !self.running
+    }
+}
+
 /// One message in a conversation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChatMsg {
@@ -217,6 +224,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_call_waits_until_it_runs_or_has_its_result() {
+        let call = |result: Option<&str>, running| Call {
+            call: lmkit_core::openai::ToolCall {
+                id: "1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            result: result.map(String::from),
+            running,
+        };
+        assert!(call(None, false).waits());
+        assert!(!call(None, true).waits());
+        assert!(!call(Some("done"), false).waits());
+        assert!(!call(Some("so far"), true).waits());
+    }
+
+    #[test]
     fn history_carries_files_that_still_exist() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("n.txt");
@@ -267,6 +291,18 @@ mod tests {
         let state = reduce(reduce(state, &token), &thought);
         assert_eq!(state.msgs.len(), 2);
         assert_eq!(state.msgs[1].thought, "hmm");
+        // After its calls, what it thinks belongs to the next reply.
+        let call = ToolCall {
+            id: "c".into(),
+            name: "sh".into(),
+            arguments: "{}".into(),
+        };
+        let calls = ChatEvent::Calls {
+            turn: 1,
+            calls: vec![call],
+        };
+        let state = reduce(reduce(state, &calls), &thought);
+        assert_eq!(state.msgs.len(), 3);
     }
 
     #[test]

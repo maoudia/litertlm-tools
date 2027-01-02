@@ -162,7 +162,7 @@ fn redraw(seed: u64, roll: u64) -> u64 {
     [0, 1, 2, 3]
         .map(|row| {
             let place = 6u64.pow(row);
-            let next = (seed / place % 6 + 1 + roll / 5u64.pow(row) % 5) % 6;
+            let next = (seed / place + 1 + roll / 5u64.pow(row) % 5) % 6;
             next * place
         })
         .iter()
@@ -1255,6 +1255,20 @@ fn copy_button(id: String, text: String, theme: &Theme) -> impl IntoElement {
     })
 }
 
+/// Whether message `i` begins the answer to a question, or the chat.
+fn opens(msgs: &[ChatMsg], i: usize) -> bool {
+    let before = i.checked_sub(1);
+    before.is_none_or(|before| msgs[before].role == Role::User)
+}
+
+/// Whether message `i` of `count` is the last and has all its text.
+fn complete(i: usize, count: usize, busy: bool) -> bool {
+    match busy {
+        true => false,
+        false => i + 1 == count,
+    }
+}
+
 /// The pages a transcript shows in place of their HTML.
 #[derive(Clone)]
 pub(crate) struct Previews {
@@ -1267,6 +1281,15 @@ pub(crate) struct Previews {
     covered: bool,
 }
 
+/// The icon of the button that switches a block, and what it does.
+fn flip_look(shown: bool, folds: bool) -> (&'static str, &'static str) {
+    match (shown, folds) {
+        (true, true) => ("close", "Hide the page"),
+        (true, false) => ("code", "Show the code"),
+        (false, _) => ("globe", "Show the page"),
+    }
+}
+
 /// Switch a block between its HTML and the page.
 fn flip_button(
     at: usize,
@@ -1275,13 +1298,7 @@ fn flip_button(
     view: WeakEntity<ChatView>,
     theme: &Theme,
 ) -> impl IntoElement {
-    let (icon, tip) = if shown && folds {
-        ("close", "Hide the page")
-    } else if shown {
-        ("code", "Show the code")
-    } else {
-        ("globe", "Show the page")
-    };
+    let (icon, tip) = flip_look(shown, folds);
     widgets::icon_button(
         format!("code-flip-{at}"),
         icon,
@@ -1559,18 +1576,9 @@ fn turn(
             );
     }
     let content = m.content;
-    let (tokens, thinks) = (
-        m.usage.as_ref().map(|u| u.reasoning_tokens),
-        m.usage.is_none(),
-    );
-    let thoughts = match (tokens, m.thought.lines().rfind(|l| !l.trim().is_empty())) {
-        (Some(n), line) => {
-            (thought(n) || line.is_some()).then(|| format!("Thought for {n} tokens"))
-        }
-        // Its last line, live, for as long as it says nothing else.
-        (None, Some(line)) if content.is_empty() => Some(markdown::line(line)),
-        (None, line) => line.map(|_| "Thought".into()),
-    };
+    let thinks = m.usage.is_none();
+    let tokens = m.usage.as_ref().map(|u| u.reasoning_tokens);
+    let thoughts = thinking_line(tokens, &m.thought, content.is_empty());
     row.map(|this| {
         if first {
             this.child(gpui::img(widgets::APP_ICON).size(px(26.)).flex_none())
@@ -1628,6 +1636,7 @@ fn turn(
                 // and one that thinks shows it above.
                 (cards.is_empty() && !thinks).then(|| {
                     div()
+                        .debug_selector(move || format!("chat-silent-{i}"))
                         .text_color(theme.muted)
                         .child("Only thinking, no answer.")
                 })
@@ -2195,7 +2204,7 @@ impl gpui::Render for ChatView {
                     }
                     cx.notify();
                 });
-                let first = i == 0 || self.state.msgs[i - 1].role == Role::User;
+                let first = opens(&self.state.msgs, i);
                 let work = (m.role == Role::User)
                     .then(|| self.work_line(i, &theme, cx))
                     .flatten();
@@ -2210,7 +2219,7 @@ impl gpui::Render for ChatView {
                         (open, unfold),
                         Previews {
                             view: cx.weak_entity(),
-                            newest: i + 1 == count && !busy,
+                            newest: complete(i, count, busy),
                             flipped: flipped.clone(),
                             covered: self.menu.is_some(),
                         },
@@ -2600,6 +2609,18 @@ fn thought(tokens: u64) -> bool {
     tokens > 0
 }
 
+/// What is said of the thinking behind a reply; `tokens` once it is over.
+fn thinking_line(tokens: Option<u64>, text: &str, silent: bool) -> Option<String> {
+    match (tokens, text.lines().rfind(|l| !l.trim().is_empty())) {
+        (Some(n), line) => {
+            (thought(n) || line.is_some()).then(|| format!("Thought for {n} tokens"))
+        }
+        // Its last line, live, for as long as it says nothing else.
+        (None, Some(line)) if silent => Some(markdown::line(line)),
+        (None, line) => line.map(|_| "Thought".into()),
+    }
+}
+
 fn spent(prompt: u64, reply: u64) -> u64 {
     prompt + reply
 }
@@ -2649,6 +2670,14 @@ fn slow_hint(loading: bool, busy: bool, messages: &[ChatMsg], active: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_opens_after_its_question_and_is_complete_at_the_end() {
+        let msgs = [Role::User, Role::Assistant, Role::Assistant].map(|r| ChatMsg::new(r, ""));
+        assert!(opens(&msgs, 0) && opens(&msgs, 1) && !opens(&msgs, 2));
+        assert!(complete(2, 3, false));
+        assert!(!complete(1, 3, false) && !complete(2, 3, true));
+    }
 
     #[gpui::test]
     async fn a_failed_regenerate_keeps_the_old_answer(cx: &mut gpui::TestAppContext) {
@@ -3287,6 +3316,7 @@ mod ui_tests {
         click(cx, "chat-project");
         cx.run_until_parked();
         assert!(shown(cx, "found-0") && shown(cx, "found-1") && !shown(cx, "project-none"));
+        assert!(shown(cx, "project-heading") && !shown(cx, "project-more"));
         click(cx, "found-0");
         view.read_with(cx, |v, _| {
             assert_eq!(v.folder(), Some(app.clone()));
@@ -3294,6 +3324,8 @@ mod ui_tests {
             assert!(v.state.msgs.is_empty() && v.listed_sessions().count() == 0);
         });
         assert_eq!(Projects::load(&sandbox.state()).current, Some(app.clone()));
+        view.update(cx, |v, cx| v.new_chat(cx));
+        assert_eq!(view.read_with(cx, |v, _| v.folder()), Some(app.clone()));
         set_msgs(&view, vec![msg(Role::User, "about app")], cx);
         view.update(cx, |v, cx| v.autosave(cx));
         assert_eq!(view.read_with(cx, |v, _| v.listed_sessions().count()), 1);
@@ -3310,6 +3342,8 @@ mod ui_tests {
         });
         view.update(cx, |v, cx| v.open_session(&about, cx));
         assert_eq!(view.read_with(cx, |v, _| v.folder()), Some(app.clone()));
+        let kept = || Projects::load(&sandbox.state()).current;
+        assert_eq!(kept(), Some(app.clone()), "also for the next start");
         view.update(cx, |v, cx| v.open_session(&loose, cx));
         assert_eq!(
             view.read_with(cx, |v, _| v.folder()),
@@ -3323,6 +3357,9 @@ mod ui_tests {
         search.update(cx, |input, cx| input.set_content("site", cx));
         cx.run_until_parked();
         assert!(shown(cx, "found-0") && !shown(cx, "project-0"));
+        search.update(cx, |input, cx| input.set_content("app", cx));
+        cx.run_until_parked();
+        assert!(shown(cx, "project-0") && !shown(cx, "project-heading"));
         search.update(cx, |input, cx| input.set_content("", cx));
         cx.run_until_parked();
 
@@ -3344,6 +3381,7 @@ mod ui_tests {
         click(cx, "chat-project");
         cx.run_until_parked();
         assert!(shown(cx, "on:project-1") && shown(cx, "project-none"));
+        assert!(shown(cx, "from-project-0") && !shown(cx, "from-project-1"));
         click(cx, "forget-project-1");
         assert!(home.path().join("fresh").is_dir());
         view.read_with(cx, |v, _| {
@@ -3670,9 +3708,13 @@ mod ui_tests {
         // An empty reply says whether it is still coming.
         let mut silent = msg(Role::Assistant, "");
         set_msgs(&view, vec![silent.clone()], cx);
+        assert!(!shown(cx, "chat-silent-0"));
         silent.usage = Some(Default::default());
+        set_msgs(&view, vec![silent.clone()], cx);
+        assert!(shown(cx, "chat-copy-0") && shown(cx, "chat-silent-0"));
+        silent.calls = vec![tool_call("a", "read_file", Some("body"))];
         set_msgs(&view, vec![silent], cx);
-        assert!(shown(cx, "chat-copy-0"));
+        assert!(!shown(cx, "chat-silent-0"), "its call says enough");
     }
 
     /// Accept the save dialog with the name it suggests.
@@ -3785,6 +3827,7 @@ mod ui_tests {
         );
         assert!(request.contains(r#""role":"system""#), "{request}");
         click(cx, "chat-think");
+        assert!(shown(cx, "on:think-Full") && !shown(cx, "on:think-Off"));
         click(cx, "think-Off");
         click(cx, "chat-add");
         click(cx, "chat-preset");
@@ -3954,11 +3997,24 @@ mod ui_tests {
             call("write_file", "notes.txt", "Wrote 11 bytes"),
             call("write_file", "no.html", "Error: denied"),
             call("read_file", "read.htm", "<h1>Hi</h1>"),
+            call("write_file", "b.html", "Wrote 11 bytes to /tmp/site/b.html"),
         ];
         let msgs = vec![wrote, msg(Role::Assistant, "Saved.")];
         set_msgs(&view, msgs.clone(), cx);
         assert!(shown(cx, "inline-900") && shown(cx, "call-0-0"));
         assert!(!shown(cx, "inline-901") && !shown(cx, "inline-902") && !shown(cx, "inline-903"));
+        assert!(shown(cx, "inline-904"), "each page has an id of its own");
+        // While the model is at it, the page waits.
+        let busy = |busy, cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| {
+                v.state.busy = busy;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        busy(true, cx);
+        assert!(!shown(cx, "inline-900"));
+        busy(false, cx);
         click(cx, "code-reveal-900");
         assert_eq!(cx.cx.opened_url().unwrap(), "file:///tmp/site/cv.HTML");
         click(cx, "code-flip-900");
@@ -4094,6 +4150,11 @@ mod ui_tests {
         settle(cx, |_| session.reports().len() == ran + 2);
 
         // The last commands go with the next message until left out.
+        set_msgs(&view, Vec::new(), cx);
+        type_in(&view, "what happened?", cx);
+        click(cx, "chat-send");
+        answered(&view, cx);
+        assert!(sandbox.requests().last().unwrap().contains("$ echo kept"));
         let told = view.read_with(cx, |v, _| v.terminal_context()).unwrap();
         assert!(told.contains("$ echo kept\n"), "{told}");
         assert!(told.contains("on this computer"), "{told}");
@@ -4549,6 +4610,75 @@ mod ui_tests {
         });
     }
 
+    fn tool_call(id: &str, name: &str, result: Option<&str>) -> crate::chat_state::Call {
+        crate::chat_state::Call {
+            call: lmkit_core::openai::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+            result: result.map(Into::into),
+            running: false,
+        }
+    }
+
+    #[gpui::test]
+    fn each_call_says_where_it_stands(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let mut reply = msg(Role::Assistant, "");
+        reply.calls = vec![
+            tool_call("a", "read_file", Some("The user refused this call.")),
+            tool_call("b", "read_file", Some("Error: no such file")),
+            tool_call("c", "read_file", Some("body")),
+            tool_call("d", "read_file", None),
+            tool_call("e", terminal::TOOL, None),
+            tool_call("f", crate::agent::TOOL, Some("found")),
+        ];
+        reply.calls[3].running = true;
+        let msgs = vec![msg(Role::User, "go"), reply];
+        set_msgs(&view, msgs.clone(), cx);
+        for (i, status) in [
+            "refused",
+            "failed",
+            "done",
+            "running…",
+            "wants to run",
+            "done",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(shown(cx, format!("status-1-{i}-{status}")), "{status}");
+            // What waits and what an agent does stand out.
+            assert_eq!(shown(cx, format!("on:call-1-{i}")), i > 3, "{i}");
+        }
+        // Without a terminal there is no machine to allow it on for good.
+        assert!(shown(cx, "call-allow-1-4") && !shown(cx, "call-always-1-4"));
+        let mut later = msgs;
+        later.push(msg(Role::User, "never mind"));
+        set_msgs(&view, later, cx);
+        assert!(shown(cx, "status-1-4-not run"));
+    }
+
+    #[gpui::test]
+    fn files_waiting_in_the_composer_stay_out_of_what_tools_answer(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        asks_to_run(&sandbox, "echo hey", false);
+        let (view, cx) = open(&sandbox, cx);
+        view.update(cx, |v, _| v.enabled.shell = true);
+        ask(&view, "go", cx);
+        // Not there: sending it would fail.
+        let file = Attachment::new(sandbox.dir.path().join("none.txt"));
+        view.update(cx, |v, _| v.pending = vec![file]);
+        click(cx, "call-allow-1-0");
+        settle(cx, |cx| view.read_with(cx, |v, _| v.state.msgs.len() == 3));
+        answered(&view, cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.pending.len(), &v.state.error), (1, &None));
+        });
+    }
+
     fn result_of(view: &View, at: usize, cx: &mut VisualTestContext) -> Option<String> {
         view.read_with(cx, |v, _| {
             v.state.msgs.get(at)?.calls.first()?.result.clone()
@@ -4653,7 +4783,9 @@ mod ui_tests {
             v.state.msgs[2].calls[0].running = false;
             v.state.msgs[2].calls[0].result = Some("found".into());
             v.state.busy = true;
+            v.helpers.insert("gone".into(), Default::default());
             v.forget_agents();
+            assert!(!v.helpers.contains_key("gone"));
             v.clock_out();
             assert!(v.work[&0].1.is_none(), "not over yet");
             cx.notify();
@@ -4790,6 +4922,36 @@ mod ui_tests {
         assert!(view.read_with(cx, |v, _| v.away.is_empty()));
     }
 
+    #[gpui::test]
+    fn a_plain_file_of_the_project_is_read_without_asking(cx: &mut TestAppContext) {
+        use crate::chat_state::Call;
+        use lmkit_core::openai::ToolCall;
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("a.txt"), "hello").unwrap();
+        let mut reply = msg(Role::Assistant, "");
+        reply.calls = vec![Call {
+            call: ToolCall {
+                id: "r".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+            result: None,
+            running: false,
+        }];
+        view.update(cx, |v, cx| v.set_home(home.path().to_path_buf(), cx));
+        set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
+        view.update(cx, |v, cx| {
+            v.enabled.shell = true;
+            v.enabled.approval = crate::tools::Approval::Reads;
+            v.advance(cx);
+        });
+        settle(cx, |cx| result_of(&view, 1, cx).is_some());
+        let said = result_of(&view, 1, cx).unwrap();
+        assert!(said.contains("hello"), "{said}");
+    }
+
     fn stands(view: &View, at: usize, cx: &mut VisualTestContext) -> Option<&'static str> {
         view.read_with(cx, |v, _| v.stands(&v.sessions[at].id))
     }
@@ -4820,7 +4982,7 @@ mod ui_tests {
         });
         settle(cx, |cx| stands(&view, 0, cx) == Some("Done"));
         cx.run_until_parked();
-        assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty()));
+        assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty() && !v.away[0].going()));
         click(cx, format!("session-{first}"));
         view.read_with(cx, |v, _| {
             let said = v.state.msgs.last().unwrap();
@@ -4854,11 +5016,21 @@ mod ui_tests {
         assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty()
             && v.state.error.is_none()));
 
+        let file = Attachment::new(sandbox.dir.path().join("list.txt"));
+        view.update(cx, |v, _| v.pending = vec![file.clone()]);
         ask("one", cx);
         click(cx, "chat-new");
         assert_eq!(typed(cx), "");
+        let saved = view.read_with(cx, |v, _| v.sessions[0].msgs[0].attachments.clone());
+        assert_eq!(saved, [file], "with its files");
         let one = view.read_with(cx, |v, _| v.sessions[0].id.clone());
         assert!(shown(cx, format!("session-{one}-Waiting")));
+        // What was being written meanwhile is not lost to it.
+        type_in(&view, "half written", cx);
+        view.update(cx, |v, cx| assert!(v.come_back(&one, cx)));
+        assert_eq!(typed(cx), "half written");
+        type_in(&view, "", cx);
+        click(cx, "chat-new");
         // Back to it: the question is where it was typed.
         click(cx, format!("session-{one}"));
         assert_eq!(typed(cx), "one");
@@ -4975,6 +5147,10 @@ mod ui_tests {
             v.within(key, cx, |v, cx| v.advance(cx));
             assert!(v.away[0].state.unanswered() && !v.away[0].at_work());
             assert_eq!(v.away[0].stands(), "Needs your OK");
+            // While more of the reply comes, there is nothing to answer yet.
+            v.away[0].state.busy = true;
+            assert_eq!(v.away[0].stands(), "Working");
+            v.away[0].state.busy = false;
             // It was meant for the terminal that was in front.
             v.show_terminal(None, cx);
             assert!(!v.away[0].state.unanswered());
@@ -5145,6 +5321,8 @@ mod ui_tests {
         move_chat(&sandbox, Some("org/alpha,gpu"), cx);
         // The chat's accelerator has nothing to start or stop.
         assert!(shown(cx, "lane-gpu-Chat") && !shown(cx, "lane-start-gpu"));
+        assert!(!shown(cx, "lane-model-gpu") && shown(cx, "lane-model-cpu"));
+        assert!(!shown(cx, "agents-why-not"), "the chat's model can work");
         assert!(shown(cx, "on:lit-gpu") && !shown(cx, "on:lit-npu"));
         assert_eq!(seated(&view, cx), [Backend::Gpu]);
         view.update(cx, |v, cx| {
@@ -5181,6 +5359,44 @@ mod ui_tests {
         click(cx, "panel-close");
         later(cx);
         assert!(view.read_with(cx, |v, _| !v.agents.looks()));
+        click(cx, "chat-lanes");
+        assert!(view.read_with(cx, |v, _| v.agents.looks()));
+    }
+
+    #[gpui::test]
+    fn the_screen_follows_a_lane_that_starts_or_an_agent_at_work(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        let follows = |cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| v.follow(cx));
+            later(cx);
+            view.read_with(cx, |v, _| v.agents.follows())
+        };
+        assert!(!follows(cx), "nothing is under way");
+        view.update(cx, |v, _| v.agents.set_phase(Backend::Npu, true));
+        assert!(follows(cx));
+        view.update(cx, |v, _| v.agents.set_phase(Backend::Npu, false));
+        later(cx);
+        assert!(!follows(cx));
+        view.update(cx, |v, _| _ = v.agents.pretend_run("count"));
+        assert!(follows(cx));
+    }
+
+    #[gpui::test]
+    fn the_model_chosen_for_a_lane_stays_when_it_is_looked_at(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        let mut saw = |model: Option<&str>| {
+            view.update(cx, |v, cx| {
+                let found = Backend::AUTO.map(|_| (None, model.map(String::from)));
+                v.saw(found, cx);
+                v.agents.chosen(Backend::Cpu)
+            })
+        };
+        assert_eq!(saw(None), None);
+        assert_eq!(saw(Some("beta")).as_deref(), Some("beta"), "its last one");
+        assert_eq!(saw(Some("org/alpha")).as_deref(), Some("beta"));
+        assert_eq!(saw(None).as_deref(), Some("beta"));
     }
 
     #[gpui::test]
@@ -5202,7 +5418,16 @@ mod ui_tests {
     fn a_lane_left_running_is_found_again_and_a_dead_one_is_off(cx: &mut TestAppContext) {
         let sandbox = Sandbox::new();
         let lane = crate::lanes::Lane::new(&main_of(&sandbox), Backend::Npu);
+        // The lane runs the program the main server is set to.
+        let path = lmkit_core::config::path(&sandbox.state());
+        let mut main = lmkit_core::config::load(&path).unwrap();
+        main.binary = sandbox.env.bin_env.clone();
+        lmkit_core::config::save(&path, &main).unwrap();
         fake_lane(&lane, "tiny").unwrap();
+        let own = lmkit_core::config::path(&lane.cmds.state_dir);
+        let own = lmkit_core::config::load(&own).unwrap();
+        assert_eq!(own.binary, main.binary);
+        assert_eq!(own.host.as_deref(), Some("127.0.0.1"));
         let (_, cx) = open_with_library(&sandbox, cx);
         settle(cx, |cx| shown(cx, "on:lit-npu"));
         lane.stop().unwrap();
@@ -5222,6 +5447,7 @@ mod ui_tests {
         // Another model than the first one offered.
         click(cx, "lane-model-cpu");
         assert!(shown(cx, "lane-cpu-org/alpha"));
+        assert!(shown(cx, "on:lane-cpu-org/alpha") && !shown(cx, "on:lane-cpu-beta"));
         click(cx, "lane-cpu-beta");
         assert!(!shown(cx, "lane-cpu-beta"), "picked");
         click(cx, "lane-start-cpu");
@@ -5382,6 +5608,10 @@ mod ui_tests {
         click(cx, "chat-tools");
         click(cx, "tool-agents");
         assert!(shown(cx, "on:tool-agents"));
+        view.update(cx, |v, _| {
+            v.enabled.shell = true;
+            assert_eq!(v.tool_count(), 2);
+        });
         click(cx, "menu-close");
         ask(&view, "go", cx);
         assert!(sandbox.requests().last().unwrap().contains("run_agent"));
@@ -5463,6 +5693,16 @@ mod ui_tests {
         answered(&view, cx);
         view.read_with(cx, |v, _| {
             assert!(v.state.msgs[1].content.starts_with("Early. Hello"));
+            assert!(v.work.contains_key(&0), "timed from its question");
+        });
+        // With nothing on its way, what belongs to no turn is let go.
+        view.update(cx, |v, cx| {
+            let stray = ChatEvent::Token {
+                turn: 99,
+                text: "x".into(),
+            };
+            v.on_event(stray, cx);
+            assert!(v.early.is_empty());
         });
     }
 
@@ -5541,6 +5781,20 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn the_server_menu_says_how_many_other_apps_have(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        click(cx, "chip-mcp");
+        assert!(!shown(cx, "mcp-more"), "none to tell of");
+        view.update(cx, |v, cx| {
+            v.importable = vec![stand_in("other")];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(shown(cx, "mcp-more"));
+    }
+
+    #[gpui::test]
     fn the_rail_shows_each_exchange_and_goes_to_it(cx: &mut TestAppContext) {
         let sandbox = Sandbox::new();
         let (view, cx) = open(&sandbox, cx);
@@ -5557,13 +5811,27 @@ mod ui_tests {
         };
         set_msgs(&view, talk(1), cx);
         assert!(!shown(cx, "rail-0"), "nothing to jump between");
+        set_msgs(&view, talk(2), cx);
+        assert!(shown(cx, "rail-0"), "two to jump between");
         set_msgs(&view, talk(3), cx);
         cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(700.)));
         cx.run_until_parked();
+        // At the end of the transcript, only the last exchange is in view.
+        // The marks go by what was painted before, so paint once more.
+        view.update(cx, |v, cx| {
+            v.scroll.scroll_to_bottom();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(shown(cx, "on:rail-4") && !shown(cx, "on:rail-0"));
         let at = cx.debug_bounds("rail-0").unwrap().center();
         cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
         cx.run_until_parked();
-        assert!(shown(cx, "rail-card-0"));
+        assert!(shown(cx, "rail-card-0") && shown(cx, "on:rail-0"));
+        let card = cx.debug_bounds("rail-card-0").unwrap();
+        assert!(card.top() < at.y, "beside the mark, not under it");
         let next = cx.debug_bounds("rail-2").unwrap().center();
         cx.simulate_mouse_move(next, None, gpui::Modifiers::default());
         cx.run_until_parked();
@@ -5633,7 +5901,7 @@ mod ui_tests {
         let sandbox = Sandbox::new();
         let (view, cx) = open(&sandbox, cx);
         let mut reply = msg(Role::Assistant, "answer");
-        reply.thought = "first I weigh it".into();
+        reply.thought = "first I weigh it\n\n```\nplan\n```".into();
         reply.usage = Some(crate::stats::Record {
             reasoning_tokens: 4,
             ..Default::default()
@@ -5643,6 +5911,8 @@ mod ui_tests {
         assert!(!shown(cx, "chat-thought-text-1"));
         click(cx, "chat-thought-1");
         assert!(shown(cx, "chat-thought-text-1"));
+        click(cx, format!("code-copy-{}", block_id(THOUGHTS + 1, 1)));
+        assert_eq!(clipboard(cx), "plan");
         click(cx, "chat-thought-1");
         assert!(!shown(cx, "chat-thought-text-1"));
     }
@@ -5729,6 +5999,7 @@ mod ui_tests {
         click(cx, "tool-shell");
         // The dangerous level is drawn as such before it is stepped back from.
         click(cx, "approval-Full auto");
+        assert!(shown(cx, "on:approval-Full auto") && !shown(cx, "on:approval-Auto"));
         click(cx, "approval-Auto");
         click(cx, "menu-close");
         type_in(&view, "loop", cx);
@@ -5834,6 +6105,11 @@ mod ui_tests {
             v.selected_preset = Some(0);
             v.choose_project(Some(Project::new(home.path().to_path_buf(), "")), cx);
         });
+        settle(cx, |cx| view.read_with(cx, |v, _| !v.skills.is_empty()));
+        view.update(cx, |v, cx| {
+            v.new_chat(cx);
+            assert!(!v.skills.is_empty(), "a new chat has them too");
+        });
         set_msgs(&view, vec![msg(Role::User, "question"), reply], cx);
         view.update(cx, |v, _| {
             v.enabled.search = true;
@@ -5841,16 +6117,22 @@ mod ui_tests {
         });
         click(cx, "chat-panel");
         assert!(shown(cx, "context-Thinking") && shown(cx, "context-Tool results"));
-        assert!(shown(cx, "context-Tool catalog"));
+        assert!(shown(cx, "context-Tool catalog") && shown(cx, "context-growth"));
+        let sizes = view.read_with(cx, |v, cx| v.context_chars(cx));
+        for size in [("Thinking", 5 * 4), ("Tool results", "{}contents".len())] {
+            assert!(sizes.contains(&size), "{size:?} {sizes:?}");
+        }
         click(cx, "panel-monitor");
+        assert!(shown(cx, "monitor-speeds"));
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(5));
         cx.run_until_parked();
         click(cx, "panel-close");
         set_msgs(&view, vec![msg(Role::Assistant, "no numbers")], cx);
         click(cx, "chat-panel");
+        assert!(!shown(cx, "context-growth"));
         click(cx, "panel-monitor");
-        assert!(shown(cx, "on:panel-monitor"));
+        assert!(shown(cx, "on:panel-monitor") && !shown(cx, "monitor-speeds"));
     }
 
     #[gpui::test]
@@ -6262,7 +6544,18 @@ mod ui_tests {
         // From the screen too; a command that then works takes the offer away.
         ran("false", "", 1);
         redraw(cx);
+        // Nothing is asked while an answer comes. The real one is over first.
         answered(&view, cx);
+        for (busy, sending) in [(true, false), (false, true), (false, false)] {
+            let was = view.update(cx, |v, _| {
+                let was = (v.state.busy, v.sending);
+                (v.state.busy, v.sending) = (busy, sending);
+                was
+            });
+            redraw(cx);
+            assert_eq!(shown(cx, "off:term-explain-1"), busy || sending);
+            view.update(cx, |v, _| (v.state.busy, v.sending) = was);
+        }
         click(cx, "term-part-screen");
         click(cx, "term-failed-explain");
         settle(cx, |cx| view.read_with(cx, |v, _| !v.sending));
@@ -6589,6 +6882,10 @@ mod ui_tests {
         settle(cx, |cx| {
             view.read_with(cx, |v, _| v.hub.count("ok").is_some())
         });
+        view.update(cx, |v, cx| {
+            v.connect("ok", cx);
+            assert!(v.connecting.is_empty(), "it is there already");
+        });
         click(cx, "chat-add");
         click(cx, "chat-tools");
 
@@ -6900,7 +7197,13 @@ mod ui_tests {
             let again = starters(redraw(last, roll));
             assert!(starters(last).iter().zip(again).all(|(a, b)| *a != b));
         }
-        assert!(now_seed() > 0);
+        // Each row takes its own digit of the roll: 1, 2, 3 and 4 here.
+        let roll = 1 + 2 * 5 + 3 * 25 + 4 * 125;
+        assert_eq!(
+            starters(redraw(0, roll)),
+            [2, 3, 4, 5].map(|n| STARTERS[n - 2][n])
+        );
+        assert!(now_seed() > 1);
     }
 
     #[test]
@@ -6912,6 +7215,15 @@ mod ui_tests {
         assert!(opens_below(Some(1), 1, 2));
         assert!(!opens_below(Some(0), 0, 2) && !opens_below(None, 1, 2));
         assert!(thought(1) && !thought(0));
+        let line = |tokens, text, silent| thinking_line(tokens, text, silent).unwrap_or_default();
+        assert_eq!(line(Some(4), "", true), "Thought for 4 tokens");
+        assert_eq!(line(Some(0), "a", false), "Thought for 0 tokens");
+        assert_eq!(line(Some(0), "", true), "");
+        assert_eq!(line(None, "a\nb\n\n", true), "b");
+        assert_eq!(line(None, "a\nb", false), "Thought");
+        assert_eq!(flip_look(true, true).0, "close");
+        assert_eq!(flip_look(true, false).0, "code");
+        assert_eq!(flip_look(false, true).0, "globe");
         assert_eq!(spent(5, 7), 12);
         assert_eq!((on(0).as_str(), on(2).as_str()), ("off", "2 on"));
         assert!(asked_twice(

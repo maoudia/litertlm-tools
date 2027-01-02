@@ -355,8 +355,12 @@ mod tests {
         );
 
         // A known one in one click, and your own; a name is used once.
+        assert!(!shown(cx, "off:catalog-time"));
         click(cx, "catalog-time");
         settle(cx, |cx| chat.read_with(cx, |c, _| c.servers.len() == 1));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(shown(cx, "off:catalog-time"), "it is there already");
         let typed = |name: &str, target: &str, cx: &mut gpui::VisualTestContext| {
             view.update(cx, |v, cx| {
                 v.name.update(cx, |i, cx| i.set_content(name, cx));

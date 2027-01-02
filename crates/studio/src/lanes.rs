@@ -462,6 +462,8 @@ mod tests {
             let got = lane.start_on(Ok(port_of(&main)), "alpha").unwrap();
             assert_eq!(got.spec, "alpha,npu");
             assert_eq!(lane.seat(), Some(got));
+            let saved = config::load(&config::path(&lane.cmds.state_dir)).unwrap();
+            assert_eq!(saved.host.as_deref(), Some(supervisor::DEFAULT_HOST));
             assert!(!main.status().unwrap().running, "the main one is untouched");
             let seen = served(&main);
             assert_eq!(seen.len(), 1);

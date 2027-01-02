@@ -67,7 +67,7 @@ impl Away {
     /// Where it stands, for the list of chats.
     pub fn stands(&self) -> &'static str {
         let mut calls = self.state.msgs.last().into_iter().flat_map(|m| &m.calls);
-        let asks = calls.any(|c| c.result.is_none() && !c.running);
+        let asks = calls.any(|c| c.waits());
         let writing = self.state.busy || self.sending;
         if (asks && !writing) || self.helpers.values().any(|w| w.0.pending().is_some()) {
             NEEDS_YOU

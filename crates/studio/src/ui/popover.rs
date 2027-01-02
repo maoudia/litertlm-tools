@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::engine::Backend;
-use crate::ui::menubar::{self, Action, Monitor};
+use crate::ui::menubar::{self, Action, Health, Monitor};
 use crate::ui::models::ModelsView;
 use crate::ui::system::{gigabytes, npu_state};
 use crate::ui::theme::{INNER, PANEL, Theme};
@@ -463,23 +463,25 @@ impl Panel {
     }
 }
 
+/// How the server is, and the colour that goes with it.
+fn standing(health: &Health, busy: bool, theme: &Theme) -> (SharedString, Hsla) {
+    if busy {
+        return ("Working…".into(), theme.warn);
+    }
+    match health.servers.len() {
+        0 | 1 if health.running => ("Running".into(), theme.ok),
+        0 | 1 if health.outside => ("Started outside the app".into(), theme.warn),
+        0 | 1 => ("Stopped".into(), theme.muted),
+        count => (format!("{count} servers").into(), theme.ok),
+    }
+}
+
 impl gpui::Render for Panel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::new(cx);
         let server = self.server(&theme, cx);
         let monitor = self.monitor.read(cx);
-        let count = monitor.health.servers.len();
-        let (state, color): (SharedString, _) = if monitor.busy {
-            ("Working…".into(), theme.warn)
-        } else if count > 1 {
-            (format!("{count} servers").into(), theme.ok)
-        } else if monitor.health.running {
-            ("Running".into(), theme.ok)
-        } else if monitor.health.outside {
-            ("Started outside the app".into(), theme.warn)
-        } else {
-            ("Stopped".into(), theme.muted)
-        };
+        let (state, color) = standing(&monitor.health, monitor.busy, &theme);
         let error = monitor
             .error
             .clone()
@@ -643,6 +645,11 @@ mod tests {
     #[test]
     fn the_numbers_and_words_of_the_panel() {
         assert_eq!((dimmed(true), dimmed(false)), (1., 0.45));
+        // Its corners are round: what is behind them shows.
+        assert_eq!(
+            panel_window(point(px(0.), px(0.)), 1).window_background,
+            gpui::WindowBackgroundAppearance::Transparent
+        );
         assert_eq!(
             (known_total(Some(0)), known_total(Some(5))),
             (None, Some(5))
@@ -694,6 +701,27 @@ mod tests {
         assert!(options.titlebar.is_none());
         assert!(matches!(options.kind, WindowKind::PopUp));
         assert!(!options.is_movable);
+        let clear = gpui::WindowBackgroundAppearance::Transparent;
+        assert!(options.window_background == clear, "round corners");
+    }
+
+    #[gpui::test]
+    fn the_panel_says_how_the_server_is(cx: &mut gpui::TestAppContext) {
+        let theme = cx.update(|cx| Theme::new(cx));
+        let said = |servers, running, outside, busy| {
+            let health = Health {
+                servers: vec![Default::default(); servers],
+                running,
+                outside,
+                ..Health::default()
+            };
+            standing(&health, busy, &theme).0.to_string()
+        };
+        assert_eq!(said(0, false, false, false), "Stopped");
+        assert_eq!(said(0, false, true, false), "Started outside the app");
+        assert_eq!(said(1, true, false, false), "Running");
+        assert_eq!(said(2, true, false, false), "2 servers");
+        assert_eq!(said(2, true, false, true), "Working…");
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! The project chip under the composer and its picker.
 
+use std::path::Path;
+
 use gpui::{Context, SharedString, div, prelude::*, px};
 
 use super::{ChatView, Menu, menu_panel, menu_title, state_dir_of};
@@ -10,6 +12,14 @@ use crate::ui::widgets::{self, Kind};
 /// Found folders shown at once; the search reaches the rest.
 const SHOWN: usize = 30;
 
+/// A folder with `home` written `~`.
+fn short(home: Option<&Path>, folder: &Path) -> String {
+    match home.and_then(|h| folder.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => folder.display().to_string(),
+    }
+}
+
 impl ChatView {
     /// The folder the tools work in: the project, else home.
     pub(super) fn folder(&self) -> Option<std::path::PathBuf> {
@@ -17,14 +27,6 @@ impl ChatView {
             .active()
             .map(|p| p.folder.clone())
             .or_else(|| self.home.clone())
-    }
-
-    /// A folder with home written `~`.
-    fn short(&self, folder: &std::path::Path) -> String {
-        match self.home.as_ref().and_then(|h| folder.strip_prefix(h).ok()) {
-            Some(rest) => format!("~/{}", rest.display()),
-            None => folder.display().to_string(),
-        }
     }
 
     /// Find the folders other tools know, off the main thread.
@@ -70,7 +72,7 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn forget_project(&mut self, folder: &std::path::Path, cx: &mut Context<Self>) {
+    pub(super) fn forget_project(&mut self, folder: &Path, cx: &mut Context<Self>) {
         let was_current = self.projects.current.as_deref() == Some(folder);
         let here = was_current && (self.at_work() || self.state.unanswered());
         let mut away = self.away.iter().filter(|c| c.going());
@@ -158,6 +160,7 @@ impl ChatView {
         let hover = theme.hover;
         let selector = id.clone();
         let remove = format!("forget-{id}");
+        let from = format!("from-{id}");
         div()
             .flex()
             .items_center()
@@ -187,10 +190,11 @@ impl ChatView {
                             .truncate()
                             .text_xs()
                             .text_color(theme.muted)
-                            .child(self.short(&project.folder)),
+                            .child(short(self.home.as_deref(), &project.folder)),
                     )
                     .children((!project.from.is_empty()).then(|| {
                         div()
+                            .debug_selector(move || from)
                             .flex_none()
                             .text_xs()
                             .text_color(theme.muted)
@@ -232,6 +236,7 @@ impl ChatView {
         let hidden = others.len().saturating_sub(SHOWN);
         let heading = |text: &'static str| {
             div()
+                .debug_selector(|| "project-heading".to_string())
                 .px_2()
                 .pt_1()
                 .text_xs()
@@ -306,5 +311,21 @@ impl ChatView {
                     .text_color(theme.muted)
                     .child(format!("{hidden} more: search to reach them."))
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_is_written_short() {
+        let home = Some(Path::new("/home/me"));
+        let app = Path::new("/home/me/app");
+        // Joined by the system, so the last separator can be its own.
+        let said = short(home, app).replace('\\', "/");
+        assert_eq!(said, "~/app");
+        assert_eq!(short(home, Path::new("/srv")), "/srv");
+        assert_eq!(short(None, app), "/home/me/app");
     }
 }

@@ -298,9 +298,21 @@ mod tests {
                 (22..23, Style::Italic)
             ]
         );
-        for plain in ["2 * 3 * 4", "a*b*c", "*open", "a * b", "*", "* *"] {
+        for plain in [
+            "2 * 3 * 4",
+            "a*b*c",
+            "*open",
+            "a * b",
+            "*",
+            "* *",
+            "a*b*",
+            "*a b*c",
+            "**a*",
+        ] {
             assert_eq!(inline(plain).text, plain);
         }
+        // A star that could also close is not its own end.
+        assert_eq!(inline("(*(x)*)").text, "((x))");
     }
 
     #[test]

@@ -436,7 +436,7 @@ fn work(config: &Config, context: &Context, job: Job, task: &str) -> Result<Stri
             .as_ref()
             .map(|usage| (usage.prompt_tokens + usage.completion_tokens) as usize);
         if let (Some(began), Some(usage)) = (written.began, reply.usage) {
-            let speed = usage.completion_tokens as f64 / began.elapsed().as_secs_f64();
+            let speed = speed(usage.completion_tokens, began.elapsed());
             config.watch.sits(seat.backend, Some(speed));
         }
         let text = String::from_utf8_lossy(&written.text).trim().to_string();
@@ -495,6 +495,11 @@ fn work(config: &Config, context: &Context, job: Job, task: &str) -> Result<Stri
     }
 }
 
+/// Tokens a second.
+fn speed(tokens: u64, took: Duration) -> f64 {
+    tokens as f64 / took.as_secs_f64()
+}
+
 fn message(role: Role, content: &str) -> HistoryMsg {
     HistoryMsg {
         role,
@@ -518,6 +523,13 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn every_job_says_what_it_does_and_speed_is_by_the_second() {
+        let said: std::collections::HashSet<_> = Job::ALL.iter().map(|job| job.about()).collect();
+        assert_eq!(said.len(), Job::ALL.len());
+        assert_eq!(speed(30, Duration::from_secs(2)), 15.);
+    }
 
     /// A server that answers each request with the next of `replies`
     /// (server-sent events) and keeps what it was asked.
@@ -957,7 +969,11 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();
         drop(closed);
-        assert!(run(&config(port, 8192), &context, Job::Builder, "x").is_err());
+        // One token asked of a window of two.
+        let config = config(port, 2);
+        assert!(run(&config, &context, Job::Builder, "x").is_err());
+        let steps = config.watch.steps();
+        assert!(steps.iter().any(|s| s.text.contains("50% full")));
     }
 
     #[test]
@@ -974,7 +990,23 @@ mod tests {
         )
         .unwrap();
         assert!(answer.starts_with("[stopped early"), "{answer}");
-        assert!(!seen.lock().unwrap()[0].contains(r#""tools""#));
+        let seen = seen.lock().unwrap();
+        assert!(!seen[0].contains(r#""tools""#));
+        assert!(!seen[0].contains("Answer now"), "it had no tools to leave");
+    }
+
+    #[test]
+    fn what_it_wrote_and_read_adds_up_when_the_server_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x".repeat(20)).unwrap();
+        let context = context(dir.path(), tools::Approval::Reads);
+        // 100 tokens asked, 10 written and 10 read: far from the 800 allowed.
+        let wrote = says("twenty characters ok").replace("data: [DONE]\n\n", "");
+        let (port, seen) = serve(vec![(wrote + ASKS_FOR_A_FILE).leak(), ANSWERS]);
+        let task = "y".repeat(200);
+        let answer = run(&config(port, 1000), &context, Job::Builder, &task).unwrap();
+        assert_eq!(answer, "it says hello");
+        assert!(seen.lock().unwrap()[1].contains("twenty characters ok"));
     }
 
     #[test]
