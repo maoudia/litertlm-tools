@@ -340,7 +340,6 @@ impl ChatView {
         let free: Vec<String> = reply
             .calls
             .iter()
-            .filter(|c| c.result.is_none() && !c.running)
             // Out of sight, nothing is typed into the terminal.
             .filter(|c| !self.behind || c.call.name != super::terminal::TOOL)
             .filter(|c| {
@@ -350,6 +349,7 @@ impl ChatView {
             })
             .map(|c| c.call.id.clone())
             .collect();
+        // Those under way or done are left alone there.
         for id in free {
             self.run_call(&id, cx);
         }
@@ -546,12 +546,14 @@ impl ChatView {
         (quiet && (self.state.busy || self.sending)).then(|| "Thinking…".into())
     }
 
+    /// A question leaves or its answer comes: nothing else is asked meanwhile.
+    pub(super) fn writing(&self) -> bool {
+        self.state.busy || self.sending
+    }
+
     /// The user allowed call `id`, or it needs no asking.
     pub(super) fn run_call(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(call) = self
-            .call_mut(id)
-            .filter(|c| c.result.is_none() && !c.running)
-        else {
+        let Some(call) = self.call_mut(id).filter(|c| c.waits()) else {
             return;
         };
         call.running = true;
@@ -622,10 +624,7 @@ impl ChatView {
     }
 
     pub(super) fn refuse_call(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self
-            .call_mut(id)
-            .is_some_and(|c| c.result.is_none() && !c.running)
-        {
+        if self.call_mut(id).is_some_and(|c| c.waits()) {
             self.answer(id, REFUSED.into(), cx);
         }
     }
@@ -653,7 +652,7 @@ impl ChatView {
             .iter()
             .enumerate()
             .flat_map(|(i, c)| {
-                let asking = waiting && c.result.is_none() && !c.running;
+                let asking = waiting && c.waits();
                 let status = match &c.result {
                     Some(r) if r == REFUSED => "refused",
                     Some(r) if r.starts_with("Error:") => "failed",

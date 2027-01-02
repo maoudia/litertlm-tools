@@ -1255,6 +1255,20 @@ fn copy_button(id: String, text: String, theme: &Theme) -> impl IntoElement {
     })
 }
 
+/// Whether message `i` begins the answer to a question, or the chat.
+fn opens(msgs: &[ChatMsg], i: usize) -> bool {
+    let before = i.checked_sub(1);
+    before.is_none_or(|before| msgs[before].role == Role::User)
+}
+
+/// Whether message `i` of `count` is the last and has all its text.
+fn complete(i: usize, count: usize, busy: bool) -> bool {
+    match busy {
+        true => false,
+        false => i + 1 == count,
+    }
+}
+
 /// The pages a transcript shows in place of their HTML.
 #[derive(Clone)]
 pub(crate) struct Previews {
@@ -2195,7 +2209,7 @@ impl gpui::Render for ChatView {
                     }
                     cx.notify();
                 });
-                let first = i == 0 || self.state.msgs[i - 1].role == Role::User;
+                let first = opens(&self.state.msgs, i);
                 let work = (m.role == Role::User)
                     .then(|| self.work_line(i, &theme, cx))
                     .flatten();
@@ -2210,7 +2224,7 @@ impl gpui::Render for ChatView {
                         (open, unfold),
                         Previews {
                             view: cx.weak_entity(),
-                            newest: i + 1 == count && !busy,
+                            newest: complete(i, count, busy),
                             flipped: flipped.clone(),
                             covered: self.menu.is_some(),
                         },
@@ -2649,6 +2663,14 @@ fn slow_hint(loading: bool, busy: bool, messages: &[ChatMsg], active: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_opens_after_its_question_and_is_complete_at_the_end() {
+        let msgs = [Role::User, Role::Assistant, Role::Assistant].map(|r| ChatMsg::new(r, ""));
+        assert!(opens(&msgs, 0) && opens(&msgs, 1) && !opens(&msgs, 2));
+        assert!(complete(2, 3, false));
+        assert!(!complete(1, 3, false) && !complete(2, 3, true));
+    }
 
     #[gpui::test]
     async fn a_failed_regenerate_keeps_the_old_answer(cx: &mut gpui::TestAppContext) {
@@ -3295,6 +3317,8 @@ mod ui_tests {
             assert!(v.state.msgs.is_empty() && v.listed_sessions().count() == 0);
         });
         assert_eq!(Projects::load(&sandbox.state()).current, Some(app.clone()));
+        view.update(cx, |v, cx| v.new_chat(cx));
+        assert_eq!(view.read_with(cx, |v, _| v.folder()), Some(app.clone()));
         set_msgs(&view, vec![msg(Role::User, "about app")], cx);
         view.update(cx, |v, cx| v.autosave(cx));
         assert_eq!(view.read_with(cx, |v, _| v.listed_sessions().count()), 1);
@@ -4795,6 +4819,36 @@ mod ui_tests {
         assert!(view.read_with(cx, |v, _| v.away.is_empty()));
     }
 
+    #[gpui::test]
+    fn a_plain_file_of_the_project_is_read_without_asking(cx: &mut TestAppContext) {
+        use crate::chat_state::Call;
+        use lmkit_core::openai::ToolCall;
+        let sandbox = Sandbox::new();
+        let (view, cx) = open(&sandbox, cx);
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("a.txt"), "hello").unwrap();
+        let mut reply = msg(Role::Assistant, "");
+        reply.calls = vec![Call {
+            call: ToolCall {
+                id: "r".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+            result: None,
+            running: false,
+        }];
+        view.update(cx, |v, cx| v.set_home(home.path().to_path_buf(), cx));
+        set_msgs(&view, vec![msg(Role::User, "go"), reply], cx);
+        view.update(cx, |v, cx| {
+            v.enabled.shell = true;
+            v.enabled.approval = crate::tools::Approval::Reads;
+            v.advance(cx);
+        });
+        settle(cx, |cx| result_of(&view, 1, cx).is_some());
+        let said = result_of(&view, 1, cx).unwrap();
+        assert!(said.contains("hello"), "{said}");
+    }
+
     fn stands(view: &View, at: usize, cx: &mut VisualTestContext) -> Option<&'static str> {
         view.read_with(cx, |v, _| v.stands(&v.sessions[at].id))
     }
@@ -4859,9 +4913,13 @@ mod ui_tests {
         assert!(view.read_with(cx, |v, _| v.state.msgs.is_empty()
             && v.state.error.is_none()));
 
+        let file = Attachment::new(sandbox.dir.path().join("list.txt"));
+        view.update(cx, |v, _| v.pending = vec![file.clone()]);
         ask("one", cx);
         click(cx, "chat-new");
         assert_eq!(typed(cx), "");
+        let saved = view.read_with(cx, |v, _| v.sessions[0].msgs[0].attachments.clone());
+        assert_eq!(saved, [file], "with its files");
         let one = view.read_with(cx, |v, _| v.sessions[0].id.clone());
         assert!(shown(cx, format!("session-{one}-Waiting")));
         // Back to it: the question is where it was typed.
@@ -5150,6 +5208,8 @@ mod ui_tests {
         move_chat(&sandbox, Some("org/alpha,gpu"), cx);
         // The chat's accelerator has nothing to start or stop.
         assert!(shown(cx, "lane-gpu-Chat") && !shown(cx, "lane-start-gpu"));
+        assert!(!shown(cx, "lane-model-gpu") && shown(cx, "lane-model-cpu"));
+        assert!(!shown(cx, "agents-why-not"), "the chat's model can work");
         assert!(shown(cx, "on:lit-gpu") && !shown(cx, "on:lit-npu"));
         assert_eq!(seated(&view, cx), [Backend::Gpu]);
         view.update(cx, |v, cx| {
@@ -5186,6 +5246,44 @@ mod ui_tests {
         click(cx, "panel-close");
         later(cx);
         assert!(view.read_with(cx, |v, _| !v.agents.looks()));
+        click(cx, "chat-lanes");
+        assert!(view.read_with(cx, |v, _| v.agents.looks()));
+    }
+
+    #[gpui::test]
+    fn the_screen_follows_a_lane_that_starts_or_an_agent_at_work(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        let follows = |cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| v.follow(cx));
+            later(cx);
+            view.read_with(cx, |v, _| v.agents.follows())
+        };
+        assert!(!follows(cx), "nothing is under way");
+        view.update(cx, |v, _| v.agents.set_phase(Backend::Npu, true));
+        assert!(follows(cx));
+        view.update(cx, |v, _| v.agents.set_phase(Backend::Npu, false));
+        later(cx);
+        assert!(!follows(cx));
+        view.update(cx, |v, _| _ = v.agents.pretend_run("count"));
+        assert!(follows(cx));
+    }
+
+    #[gpui::test]
+    fn the_model_chosen_for_a_lane_stays_when_it_is_looked_at(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new();
+        let (view, _, cx) = agents_tab(&sandbox, cx);
+        let mut saw = |model: Option<&str>| {
+            view.update(cx, |v, cx| {
+                let found = Backend::AUTO.map(|_| (None, model.map(String::from)));
+                v.saw(found, cx);
+                v.agents.chosen(Backend::Cpu)
+            })
+        };
+        assert_eq!(saw(None), None);
+        assert_eq!(saw(Some("beta")).as_deref(), Some("beta"), "its last one");
+        assert_eq!(saw(Some("org/alpha")).as_deref(), Some("beta"));
+        assert_eq!(saw(None).as_deref(), Some("beta"));
     }
 
     #[gpui::test]
@@ -5207,7 +5305,16 @@ mod ui_tests {
     fn a_lane_left_running_is_found_again_and_a_dead_one_is_off(cx: &mut TestAppContext) {
         let sandbox = Sandbox::new();
         let lane = crate::lanes::Lane::new(&main_of(&sandbox), Backend::Npu);
+        // The lane runs the program the main server is set to.
+        let path = lmkit_core::config::path(&sandbox.state());
+        let mut main = lmkit_core::config::load(&path).unwrap();
+        main.binary = sandbox.env.bin_env.clone();
+        lmkit_core::config::save(&path, &main).unwrap();
         fake_lane(&lane, "tiny").unwrap();
+        let own = lmkit_core::config::path(&lane.cmds.state_dir);
+        let own = lmkit_core::config::load(&own).unwrap();
+        assert_eq!(own.binary, main.binary);
+        assert_eq!(own.host.as_deref(), Some("127.0.0.1"));
         let (_, cx) = open_with_library(&sandbox, cx);
         settle(cx, |cx| shown(cx, "on:lit-npu"));
         lane.stop().unwrap();
@@ -5227,6 +5334,7 @@ mod ui_tests {
         // Another model than the first one offered.
         click(cx, "lane-model-cpu");
         assert!(shown(cx, "lane-cpu-org/alpha"));
+        assert!(shown(cx, "on:lane-cpu-org/alpha") && !shown(cx, "on:lane-cpu-beta"));
         click(cx, "lane-cpu-beta");
         assert!(!shown(cx, "lane-cpu-beta"), "picked");
         click(cx, "lane-start-cpu");
@@ -5860,16 +5968,22 @@ mod ui_tests {
         });
         click(cx, "chat-panel");
         assert!(shown(cx, "context-Thinking") && shown(cx, "context-Tool results"));
-        assert!(shown(cx, "context-Tool catalog"));
+        assert!(shown(cx, "context-Tool catalog") && shown(cx, "context-growth"));
+        let sizes = view.read_with(cx, |v, cx| v.context_chars(cx));
+        for size in [("Thinking", 5 * 4), ("Tool results", "{}contents".len())] {
+            assert!(sizes.contains(&size), "{size:?} {sizes:?}");
+        }
         click(cx, "panel-monitor");
+        assert!(shown(cx, "monitor-speeds"));
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(5));
         cx.run_until_parked();
         click(cx, "panel-close");
         set_msgs(&view, vec![msg(Role::Assistant, "no numbers")], cx);
         click(cx, "chat-panel");
+        assert!(!shown(cx, "context-growth"));
         click(cx, "panel-monitor");
-        assert!(shown(cx, "on:panel-monitor"));
+        assert!(shown(cx, "on:panel-monitor") && !shown(cx, "monitor-speeds"));
     }
 
     #[gpui::test]
@@ -6281,6 +6395,17 @@ mod ui_tests {
         // From the screen too; a command that then works takes the offer away.
         ran("false", "", 1);
         redraw(cx);
+        // Nothing is asked while an answer comes.
+        for (busy, sending) in [(true, false), (false, true), (false, false)] {
+            let was = view.update(cx, |v, _| {
+                let was = (v.state.busy, v.sending);
+                (v.state.busy, v.sending) = (busy, sending);
+                was
+            });
+            redraw(cx);
+            assert_eq!(shown(cx, "off:term-explain-1"), busy || sending);
+            view.update(cx, |v, _| (v.state.busy, v.sending) = was);
+        }
         answered(&view, cx);
         click(cx, "term-part-screen");
         click(cx, "term-failed-explain");
@@ -6607,6 +6732,10 @@ mod ui_tests {
         });
         settle(cx, |cx| {
             view.read_with(cx, |v, _| v.hub.count("ok").is_some())
+        });
+        view.update(cx, |v, cx| {
+            v.connect("ok", cx);
+            assert!(v.connecting.is_empty(), "it is there already");
         });
         click(cx, "chat-add");
         click(cx, "chat-tools");

@@ -6,6 +6,8 @@ exclude_globs = ["crates/studio/src/ui/tray.rs"]
 exclude_re = [
     # Helpers of the tests themselves.
     "tests::",
+    "_for_test",
+    "has_importable",
     # A headless window cannot tell that its title bar was double-clicked,
     "replace == with != in <impl gpui::Render for Shell>::render",
     # nor what was painted after the text.

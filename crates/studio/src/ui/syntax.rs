@@ -98,12 +98,12 @@ mod tests {
         for dark in [false, true] {
             let found = spans("python", code, dark);
             assert!(coloured(code, &found).contains(&"return"), "{found:?}");
+            assert!(found.iter().all(|(_, style)| style.color.is_some()));
         }
-        // Asked again, it is remembered.
-        assert!(Rc::ptr_eq(
-            &spans("python", code, true),
-            &spans("python", code, true)
-        ));
+        // Asked again, it is remembered, also after another.
+        let first = spans("python", code, true);
+        spans("python", "x = 1", true);
+        assert!(Rc::ptr_eq(&first, &spans("python", code, true)));
     }
 
     #[test]

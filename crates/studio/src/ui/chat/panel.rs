@@ -10,6 +10,7 @@ use gpui::{Context, FontWeight, Hsla, Image, Task, div, prelude::*, px, relative
 use super::tooling::{asked, brief};
 use super::{ChatView, Fill, open_button};
 use crate::chat_state::Role;
+use crate::stats::Record;
 use crate::ui::system::{self, Readings, gigabytes};
 use crate::ui::theme::{INNER, Theme};
 use crate::ui::webview;
@@ -213,6 +214,22 @@ fn call_title(name: &str) -> String {
 
 fn percent(used: u64, total: u64) -> u64 {
     used * 100 / total.max(1)
+}
+
+/// How much of a prompt the server still had, in percent; none if nothing.
+fn cached(usage: &Record) -> Option<u64> {
+    let kept = Some(usage.cached_tokens).filter(|n| *n > 0)?;
+    (kept * 100).checked_div(usage.prompt_tokens)
+}
+
+/// What the window held once a reply was done.
+fn held(usage: &Record) -> u64 {
+    usage.prompt_tokens + usage.completion_tokens
+}
+
+/// How much of the bar `n` tokens out of `max` take, all of it at most.
+fn share(n: u64, max: u64) -> f32 {
+    (n as f32 / max as f32).min(1.)
 }
 
 fn row(name: impl Into<gpui::SharedString>, value: String, theme: &Theme) -> gpui::Div {
@@ -476,10 +493,10 @@ impl ChatView {
                 .p_3()
                 .pt(px(36.))
                 // The terminal fills the height and scrolls itself.
-                .when(
-                    !matches!(tab, PanelTab::Terminal | PanelTab::Page),
-                    |this| this.overflow_y_scroll(),
-                )
+                .map(|this| match tab {
+                    PanelTab::Terminal | PanelTab::Page => this,
+                    _ => this.overflow_y_scroll(),
+                })
                 .border_l_1()
                 .border_color(theme.border)
                 .bg(theme.bg)
@@ -504,7 +521,7 @@ impl ChatView {
     }
 
     /// The length of each thing the next request carries.
-    fn context_chars(&self, cx: &gpui::App) -> [(&'static str, usize); 8] {
+    pub(super) fn context_chars(&self, cx: &gpui::App) -> [(&'static str, usize); 8] {
         let messages = self
             .state
             .msgs
@@ -573,14 +590,11 @@ impl ChatView {
             .iter()
             .filter_map(|m| m.usage.as_ref())
             .collect();
-        let cached = replies
-            .last()
-            .filter(|u| u.cached_tokens > 0 && u.prompt_tokens > 0)
-            .map(|u| u.cached_tokens * 100 / u.prompt_tokens);
+        let cached = replies.last().and_then(|u| cached(u));
         let sizes: Vec<u64> = replies
             .iter()
             .skip(replies.len().saturating_sub(REPLIES))
-            .map(|u| u.prompt_tokens + u.completion_tokens)
+            .map(|u| held(u))
             .collect();
         let accent = if fill.nearly_full() {
             theme.warn
@@ -588,7 +602,7 @@ impl ChatView {
             theme.accent
         };
         let Fill { model, used, max } = fill.clone();
-        let share = |n: u64| relative((n as f32 / max as f32).min(1.));
+        let share = |n: u64| relative(share(n, max));
         let summary = widgets::card(theme)
             .child(div().text_xs().text_color(theme.muted).child(model))
             .child(
@@ -662,6 +676,7 @@ impl ChatView {
             .when(!sizes.is_empty(), |this| {
                 this.child(
                     widgets::card(theme)
+                        .debug_selector(|| "context-growth".to_string())
                         .child(widgets::section("ADDED OVER TIME", "per reply", theme))
                         .child(bars(
                             &sizes,
@@ -726,12 +741,9 @@ impl ChatView {
                         theme,
                     ))
                     .when(!decode.is_empty(), |this| {
-                        this.child(bars(
-                            &decode,
-                            decode.iter().copied().max().unwrap_or(1),
-                            theme.accent,
-                            theme,
-                        ))
+                        let top = decode.iter().copied().max().unwrap_or(1);
+                        let past = bars(&decode, top, theme.accent, theme);
+                        this.child(past.debug_selector(|| "monitor-speeds".to_string()))
                     }),
             )
             .child(graph(
@@ -769,8 +781,7 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Panel, PanelTab, breakdown, call_title, height, hits, host, percent};
-    use gpui::px;
+    use super::*;
 
     #[test]
     fn bars_and_titles_read_right() {
@@ -824,6 +835,22 @@ mod tests {
     #[test]
     fn memory_is_a_share_of_the_total() {
         assert_eq!((percent(3, 4), percent(9, 0)), (75, 900));
+        assert_eq!((share(1, 4), share(8, 4)), (0.25, 1.));
+    }
+
+    #[test]
+    fn a_reply_says_what_it_held_and_what_was_cached() {
+        let usage = |cached_tokens, prompt_tokens| Record {
+            cached_tokens,
+            prompt_tokens,
+            completion_tokens: 7,
+            ..Record::default()
+        };
+        assert_eq!(held(&usage(0, 100)), 107);
+        assert_eq!(cached(&usage(50, 200)), Some(25));
+        assert_eq!(cached(&usage(1, 100)), Some(1));
+        assert_eq!(cached(&usage(0, 100)), None);
+        assert_eq!(cached(&usage(5, 0)), None);
     }
 
     #[test]

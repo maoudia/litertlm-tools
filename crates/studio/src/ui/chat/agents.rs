@@ -27,6 +27,11 @@ const BEAT: Duration = Duration::from_millis(300);
 /// Where the block ids of answers begin; no chat has that many messages.
 const ANSWERS: usize = 1_000_000;
 
+/// The block id of the answer of run `id`.
+fn answer_id(id: usize) -> usize {
+    ANSWERS + id
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Phase {
     #[default]
@@ -181,7 +186,11 @@ impl ChatView {
     }
 
     /// Note how the lanes were found; whether to look again.
-    fn saw(&mut self, found: [(Option<Seat>, Option<String>); 3], cx: &mut Context<Self>) -> bool {
+    pub(super) fn saw(
+        &mut self,
+        found: [(Option<Seat>, Option<String>); 3],
+        cx: &mut Context<Self>,
+    ) -> bool {
         for (backend, (seat, model)) in Backend::AUTO.into_iter().zip(found) {
             let post = self.agents.post(backend);
             // One on its way up or down says so itself.
@@ -653,13 +662,11 @@ impl ChatView {
             Backend::Cpu => "Models for the CPU",
         };
         let rows = self.fitting(backend, cx).into_iter().map(|id| {
-            let kind = if chosen.as_ref() == Some(&id) {
-                Kind::Tinted
-            } else {
-                Kind::Plain
-            };
+            let on = chosen.as_ref() == Some(&id);
+            let kind = if on { Kind::Tinted } else { Kind::Plain };
+            let mark = widgets::mark(on, format!("on:lane-{}-{id}", backend.id()));
             let name = crate::ui::model_name(&id, cx);
-            div().flex().child(widgets::button(
+            div().flex().children(mark).child(widgets::button(
                 format!("lane-{}-{id}", backend.id()),
                 None,
                 name,
@@ -805,7 +812,7 @@ impl ChatView {
                     .px_3()
                     .text_sm()
                     .when(failed, |this| this.text_color(theme.danger))
-                    .child(reply(ANSWERS + id, &text, theme, None)),
+                    .child(reply(answer_id(id), &text, theme, None)),
             )
             .child(
                 div()
@@ -934,18 +941,27 @@ impl ChatView {
     }
 }
 
+/// The time shown beside a step: not under a second, and not for an agent,
+/// whose own time is that of the steps under it.
+fn time_of(step: &agent::Step) -> Option<Duration> {
+    match step.heads {
+        true => None,
+        false => step.took.filter(|took| took.as_secs() > 0),
+    }
+}
+
 /// What an agent did and is doing, a line each.
 pub(super) fn steps_part(watch: &Watch, key: &str, theme: &Theme) -> gpui::Div {
     let steps = watch.steps().into_iter().enumerate().map(|(n, step)| {
         let live = step.took.is_none();
-        // An agent's own time is that of the steps under it.
-        let time = step.took.filter(|t| !step.heads && t.as_secs() > 0);
-        widgets::activity(step.icon, step.text, step.heads, theme)
+        let time = time_of(&step);
+        let heads = step.heads;
+        widgets::activity(step.icon, step.text, heads, theme)
             .debug_selector({
                 let key = key.to_string();
                 move || format!("step-{key}-{n}")
             })
-            .when(!step.heads, |this| this.pl_6())
+            .map(|this| if heads { this } else { this.pl_6() })
             .children(time.map(|t| div().text_xs().text_color(theme.muted).child(took(t))))
             .children(live.then(|| widgets::spinner(format!("step-live-{key}-{n}"), theme)))
     });
@@ -957,6 +973,14 @@ pub(super) fn steps_part(watch: &Watch, key: &str, theme: &Theme) -> gpui::Div {
 impl Agents {
     pub(super) fn tasks(&self) -> Entity<TextInput> {
         self.tasks.clone()
+    }
+
+    pub(super) fn follows(&self) -> bool {
+        self.following
+    }
+
+    pub(super) fn chosen(&self, backend: Backend) -> Option<String> {
+        self.posts[backend as usize].model.clone()
     }
 
     pub(super) fn looks(&self) -> bool {
@@ -1007,5 +1031,22 @@ mod tests {
         assert_eq!([1, 2].map(counted), ["1 step", "2 steps"]);
         assert_eq!(took(Duration::from_secs(59)), "59 s");
         assert_eq!(took(Duration::from_secs(125)), "2 min 5 s");
+        assert!(answer_id(0) >= ANSWERS && answer_id(2) == answer_id(1) + 1);
+    }
+
+    #[test]
+    fn a_step_that_took_a_while_says_so() {
+        let time = |heads, millis| {
+            time_of(&agent::Step {
+                icon: "brain",
+                text: String::new(),
+                heads,
+                began: Instant::now(),
+                took: Some(Duration::from_millis(millis)),
+            })
+        };
+        assert_eq!(time(false, 999), None);
+        assert_eq!(time(false, 2000), Some(Duration::from_secs(2)));
+        assert_eq!(time(true, 2000), None);
     }
 }

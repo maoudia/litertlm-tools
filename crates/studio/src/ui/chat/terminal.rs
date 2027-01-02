@@ -27,6 +27,17 @@ const SHOWN_LINES: usize = 60;
 /// Lines of output on a card.
 const CARD_LINES: usize = 12;
 
+/// Whether an output is too long for its card.
+fn folds(output: &str) -> bool {
+    output.trim_end().lines().count() > CARD_LINES
+}
+
+/// The number of command `i` of those kept, after `before` that are not: it
+/// stays the same as older ones are let go.
+fn nth(before: u64, i: usize) -> u64 {
+    before + i as u64 + 1
+}
+
 /// What the model is told about a command it ran.
 fn report(block: &Report) -> String {
     match block.status {
@@ -502,7 +513,7 @@ impl ChatView {
                     Some("spark"),
                     "Explain",
                     Kind::Tinted,
-                    self.sending || self.state.busy,
+                    self.writing(),
                     theme,
                     cx.listener(move |this, _: &ClickEvent, _w, cx| this.explain(&last, cx)),
                 )),
@@ -750,18 +761,15 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let unfolded = self.terminals.unfolded.contains(&number);
-        let folds = report.output.trim_end().lines().count() > CARD_LINES;
+        let folds = folds(&report.output);
         let failed = (!verdict(report.status).1).then(|| report.clone());
-        if !folds && failed.is_none() {
-            return None;
-        }
         let explain = failed.map(|report| {
             widgets::button(
                 format!("term-explain-{i}"),
                 Some("spark"),
                 "Explain",
                 Kind::Tinted,
-                self.sending || self.state.busy,
+                self.writing(),
                 theme,
                 cx.listener(move |this, _: &ClickEvent, _w, cx| this.explain(&report, cx)),
             )
@@ -782,7 +790,13 @@ impl ChatView {
                 }),
             )
         });
-        Some(div().flex().gap_2().children(explain).children(more))
+        let parts: Vec<_> = explain
+            .map(IntoElement::into_any_element)
+            .into_iter()
+            .chain(more.map(IntoElement::into_any_element))
+            .collect();
+        parts.first()?;
+        Some(div().flex().gap_2().children(parts))
     }
 
     /// Every command that ended, newest first.
@@ -810,7 +824,7 @@ impl ChatView {
             .map(|(i, report)| {
                 let (label, ok) = verdict(report.status);
                 let fg = if ok { theme.ok } else { theme.danger };
-                let number = before + i as u64 + 1;
+                let number = nth(before, i);
                 let unfolded = self.terminals.unfolded.contains(&number);
                 let shown = tail(
                     &report.output,
@@ -941,6 +955,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_output_folds_and_a_command_keeps_its_number() {
+        assert!(!folds(&"line\n".repeat(CARD_LINES)));
+        assert!(folds(&"line\n".repeat(CARD_LINES + 1)));
+        assert_eq!([nth(0, 0), nth(3, 0), nth(2, 1)], [1, 4, 4]);
+    }
+
+    #[test]
     fn the_model_is_told_when_a_command_still_runs() {
         let block = Report {
             output: "so far\n".into(),
@@ -952,7 +973,7 @@ mod tests {
 
 /// The call is a terminal command that has not run or been refused yet.
 fn waiting(c: &Call) -> bool {
-    c.call.name == TOOL && c.result.is_none() && !c.running
+    c.call.name == TOOL && c.waits()
 }
 
 /// The badge text of a finished command, and whether it went well.

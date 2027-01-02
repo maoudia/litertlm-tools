@@ -406,6 +406,21 @@ mod tests {
         assert!(monitor.read_with(cx, |m, _| m.error.as_ref().unwrap().contains("pid")));
     }
 
+    #[gpui::test]
+    fn a_restart_is_another_server(cx: &mut gpui::TestAppContext) {
+        let sandbox = Sandbox::new();
+        let cmds = sandbox.env.server_cmds().unwrap();
+        let monitor = cx.update(|cx| cx.new(|_| Monitor::new(cmds)));
+        let file = lmkit_core::supervisor::pid_file(&sandbox.state());
+        monitor.update(cx, |m, cx| m.toggle(cx));
+        cx.run_until_parked();
+        let first = std::fs::read_to_string(&file).unwrap();
+        monitor.update(cx, |m, cx| m.restart(cx));
+        cx.run_until_parked();
+        assert!(monitor.read_with(cx, |m, _| m.error.is_none() && !m.busy));
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), first);
+    }
+
     #[test]
     fn speeds_are_the_last_reply_and_the_mean() {
         assert_eq!(speed(&[]), Speed::default());
@@ -497,6 +512,7 @@ mod tests {
         monitor.read_with(cx, |m, _| {
             assert!(m.health.running, "{:?}", m.error);
             assert_eq!(m.toggle_label(), "Stop Server");
+            assert!(m.lines()[0].starts_with("LMKit Server: Running"));
             assert_eq!(m.can(), (true, true));
         });
         monitor.update(cx, |m, _| {
