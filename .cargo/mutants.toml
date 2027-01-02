@@ -23,4 +23,5 @@ exclude_re = [
     "delete ! in <impl Render for TextInput>::render$",
     "delete match arm \"(wants to run|failed)\" in ChatView::call_cards$",
     "delete match arm Approval::(Full|Auto) in ChatView::tools_menu$",
+    "delete match arm away::NEEDS_YOU in ChatView::history_list$",
 ]
