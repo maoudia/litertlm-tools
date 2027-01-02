@@ -277,13 +277,27 @@ keeps the command layer over `lmkit-core` and renders:
   goes with the request, its chats are listed together, and projects known to
   Claude Code, opencode and Codex can be picked.
 
+### Several chats at once
+
+A chat goes on when you open another one: its reply, its tools and its agents.
+The list of chats shows where each one stands: **Working**, **Waiting** (its
+model is busy), **Needs your OK**, **Stopped** (open it to see why) or **Done**.
+
+- Replies and agents share one queue: one at a time on each accelerator, first
+  come, first served.
+- A chat you left keeps to the model it was using until its answer is complete.
+- Nothing is approved for you: what needs a yes waits until you open the chat.
+  A chat out of sight never types into the terminal by itself.
+- Deleting a chat stops its work. So does closing the app.
+
 ### Agents on the GPU, NPU and CPU at once
 
 The chat uses one accelerator. The **Agents** tab of the side panel can start
-one more model on each of the others, so all three work at the same time. The
+one more model on each of the others, so they work at the same time. The
 button beside the context meter shows which ones are running and opens the tab.
 
-1. Pick a model for each accelerator and press **Start**, or **Start all**.
+1. Pick a model for each accelerator and press **Start**, or **Start NPU and
+   GPU** for those two.
    Each one runs as a `litert-lm` server of its own (a lane), which only this
    computer can reach. It keeps its model in memory until you press **Stop**,
    and stays on when the app closes.
@@ -292,16 +306,16 @@ button beside the context meter shows which ones are running and opens the tab.
 3. Read, copy or add an answer to your message. Answers stay until you remove
    them or close the window.
 
-| Agent | What it does | Tools | First choice |
-| --- | --- | --- | --- |
-| Scout | finds facts | all but writing files | NPU |
-| Builder (default) | does the work | all that are on | GPU |
-| Reviewer | checks work, answers `OK:` or `FIX:` | all but writing files | CPU |
-| Team | Scout, then Builder, then Reviewer, who can send it back once | as above | as above |
+| Agent | What it does | Tools |
+| --- | --- | --- |
+| Scout | finds facts | all but writing files |
+| Builder (default) | does the work | all that are on |
+| Reviewer | checks work, answers `OK:` or `FIX:` | all but writing files |
+| Team | Scout, then Builder, then Reviewer, who can send it back once | as above |
 
-An agent takes the next free accelerator when its first choice is busy, and the
-chat's own model last. Give a Team several tasks and they go through like an
-assembly line, with every accelerator at work. A Scout or a Reviewer may still
+Agents take the free accelerator that needs the least energy: the NPU, then the
+GPU when the NPU is busy, then the CPU if you started it. Give a Team several
+tasks and they go through like an assembly line. A Scout or a Reviewer may still
 run commands, under the same approval rules as the chat. The chat model can pick
 the kind of agent too.
 
@@ -315,6 +329,16 @@ Mac with an M3 Max:
 | --- | --- | --- | --- | --- |
 | GPU alone | 106 tok/s | | | 106 tok/s |
 | All three | 105 tok/s | 51 tok/s | 44 tok/s | 200 tok/s |
+
+What it costs, on the same Mac, for jobs that each summarise a log of about
+5,800 tokens (32k windows, power of the whole computer):
+
+| At work | Jobs a minute | Power | Energy a job, above idle |
+| --- | --- | --- | --- |
+| NPU | 18 | 22 W | 44 J |
+| NPU and GPU | 38 | 57 W | 76 J |
+| GPU | 25 | 53 W | 108 J |
+| All three | 36 | 71 W | 105 J |
 
 ### What the model may run
 
@@ -554,10 +578,13 @@ fuzz — in the spirit of a RetroBoard-style estate:
   `xvfb-run` on Linux) on all three OSes, with the same coverage gate for the
   Studio on macOS.
 - **Post-gate reports** — after every CI run on main, the
-  [Reports workflow](.github/workflows/reports.yml) re-runs the test suite
-  and a mutation analysis against that exact commit and publishes an
-  [Allure report](https://maoudia.github.io/litertlm-tools/) to GitHub Pages
-  — unit and mutation results in one place. Mutation analysis is
+  [Reports workflow](.github/workflows/reports.yml) publishes everything in one
+  [Allure report](https://maoudia.github.io/litertlm-tools/) on GitHub Pages:
+  the tests on macOS, Linux and Windows, the coverage of each file (and
+  [line by line](https://maoudia.github.io/litertlm-tools/coverage/)), the
+  mutants, and the last CI, security, fuzz and mutation runs. A mutant that
+  survived is shown as failed; one that hung the tests, or a job that did not
+  finish, as broken. Mutation analysis is
   `cargo-mutants` on the whole project. `lmkit-core` runs on Ubuntu and
   Windows (so each platform's `#[cfg]` code is compiled somewhere) and the
   merged score is ratcheted against `.quality/mutation-floor.json` (**1.0**);

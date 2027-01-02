@@ -101,7 +101,7 @@ function results(outDir) {
     .map((f) => JSON.parse(readFileSync(join(outDir, f), "utf8")));
 }
 
-test("each mutant outcome becomes a testcase: killed->passed, survived/timed_out->failed", (t) => {
+test("each mutant outcome becomes a testcase: killed->passed, survived->failed, timed_out->broken", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "mutation-allure-out-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, "results");
@@ -125,7 +125,7 @@ test("each mutant outcome becomes a testcase: killed->passed, survived/timed_out
   assert.ok(missed.statusDetails.trace.includes("false"), "trace carries the replacement");
 
   const timedOut = byName["crates/core/src/config.rs:40:9: replace == with != in save"];
-  assert.equal(timedOut.status, "failed", "timed out => failed");
+  assert.equal(timedOut.status, "broken", "timed out => broken");
   assert.ok(/timed?\s?-?out/i.test(timedOut.statusDetails.message), timedOut.statusDetails.message);
 
   // Minimum allure shape on every result.

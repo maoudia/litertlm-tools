@@ -17,6 +17,9 @@ use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::{INNER, PANEL, Theme};
 use crate::ui::widgets::{self, Kind};
 
+/// Started with one press. Not the CPU: it makes much heat for little work.
+const TOGETHER: [Backend; 2] = [Backend::Npu, Backend::Gpu];
+
 /// Between two looks at the lanes.
 const LOOK: Duration = Duration::from_secs(2);
 /// Between two redraws while something is under way.
@@ -236,6 +239,7 @@ impl ChatView {
                     cx.notify();
                     view.forget_agents();
                     view.agents.following = view.at_work()
+                        || view.away.iter().any(|chat| chat.at_work())
                         || view.agents.starting()
                         || view.agents.working().next().is_some();
                     view.agents.following
@@ -248,8 +252,10 @@ impl ChatView {
 
     /// The installed models `backend` can run.
     fn fitting(&self, backend: Backend, cx: &gpui::App) -> Vec<String> {
-        let library = self.library.as_ref();
-        library.map_or_else(Vec::new, |l| lanes::fitting(&l.read(cx).rows, backend))
+        let library = self.library.as_ref().map(|l| l.read(cx));
+        library.map_or_else(Vec::new, |l| {
+            lanes::fitting(&l.rows, backend, |id| l.info.get(id)?.context)
+        })
     }
 
     /// The model a lane would start with: the one picked while it is still
@@ -450,7 +456,7 @@ impl ChatView {
 
     /// The three accelerators side by side, and what holds for all of them.
     fn lanes_part(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let startable = Backend::AUTO.map(|b| self.can_start(b, cx)).contains(&true);
+        let startable = TOGETHER.map(|b| self.can_start(b, cx)).contains(&true);
         let running = self.agents.posts.iter().any(|post| post.seat.is_some());
         let errors = Backend::AUTO.into_iter().zip(&self.agents.posts);
         let errors = errors.filter_map(|(b, post)| {
@@ -491,7 +497,7 @@ impl ChatView {
                             .min_w_0()
                             .text_xs()
                             .text_color(theme.muted)
-                            .child("Each one started keeps its own model in memory."),
+                            .child("Each one keeps its model in memory. The CPU runs hot: start it only if needed."),
                     )
                     .children(running.then(|| {
                         widgets::button(
@@ -511,12 +517,12 @@ impl ChatView {
                     .child(widgets::button(
                         "lanes-start",
                         None,
-                        "Start all",
+                        "Start NPU and GPU",
                         Kind::Primary,
                         !startable,
                         theme,
                         cx.listener(|view, _: &gpui::ClickEvent, _w, cx| {
-                            for backend in Backend::AUTO {
+                            for backend in TOGETHER {
                                 view.start_lane(backend, cx);
                             }
                         }),

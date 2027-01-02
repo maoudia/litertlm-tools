@@ -26,10 +26,6 @@ ignore = [
     # bincode 1.x is unmaintained, not vulnerable; syntect only reads with it
     # the grammars and themes compiled into the studio.
     "RUSTSEC-2025-0141",
-    # Linux only: another local program can cut the studio off from D-Bus. zbus
-    # 5.x, which gpui 0.3 brings, has no fixed version; the 6.x copy is fixed.
-    # Remove it, here and in .cargo/audit.toml, once gpui uses zbus >= 6.9.
-    "RUSTSEC-2026-0724",
 ]
 
 [bans]

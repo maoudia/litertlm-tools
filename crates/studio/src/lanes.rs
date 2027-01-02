@@ -223,10 +223,15 @@ pub fn served(main: &ServerCmds) -> Vec<Served> {
     first.into_iter().chain(lanes).collect()
 }
 
-/// The models `backend` can run, builds made for it alone first.
-pub fn fitting(rows: &[ModelRow], backend: Backend) -> Vec<String> {
+/// The models `backend` can run, builds made for it alone first, and of those
+/// the one with the largest context `window`.
+pub fn fitting(
+    rows: &[ModelRow],
+    backend: Backend,
+    window: impl Fn(&str) -> Option<u32>,
+) -> Vec<String> {
     let mut fit: Vec<&ModelRow> = rows.iter().filter(|r| r.runs.contains(&backend)).collect();
-    fit.sort_by_key(|r| r.runs.len());
+    fit.sort_by_key(|r| (r.runs.len(), std::cmp::Reverse(window(&r.id))));
     fit.into_iter().map(|r| r.id.clone()).collect()
 }
 
@@ -235,6 +240,10 @@ struct Room {
     busy: HashSet<Backend>,
     /// Seats of lanes stopped since: an agent that waited must not take one.
     gone: Vec<Seat>,
+    /// Who waits, longest first, and the accelerators that would do.
+    line: Vec<(u64, Vec<Backend>)>,
+    /// The last number given to one who waits.
+    number: u64,
 }
 
 /// Shares the seats between agents, one agent a seat.
@@ -250,19 +259,30 @@ pub struct Claim {
 
 impl Pool {
     /// Take the first free one of `seats`, waiting for one while they are all
-    /// taken. `None` when there is no seat left, or once `stopped`.
+    /// taken. First come, first served. `None` when there is no seat left, or once `stopped`.
     pub fn claim(&self, seats: &[Seat], stopped: impl Fn() -> bool) -> Option<Claim> {
         let (room, freed) = &*self.0;
         let mut taken = room.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.number += 1;
+        let number = taken.number;
+        let wanted = seats.iter().map(|s| s.backend).collect();
+        taken.line.push((number, wanted));
         loop {
             let mut open = seats.iter().filter(|s| !taken.gone.contains(s)).peekable();
-            if open.peek().is_none() || stopped() {
-                return None;
-            }
-            if let Some(seat) = open.find(|s| !taken.busy.contains(&s.backend)) {
-                taken.busy.insert(seat.backend);
-                return Some(Claim {
-                    seat: seat.clone(),
+            let over = open.peek().is_none() || stopped();
+            let free = |seat: &&Seat| {
+                let mut before = taken.line.iter().take_while(|(n, _)| *n != number);
+                !taken.busy.contains(&seat.backend)
+                    && !before.any(|(_, wanted)| wanted.contains(&seat.backend))
+            };
+            let seat = open.find(free).filter(|_| !over).cloned();
+            if over || seat.is_some() {
+                taken.line.retain(|(n, _)| *n != number);
+                taken.busy.extend(seat.as_ref().map(|s| s.backend));
+                // The next in line may have waited for this one only.
+                freed.notify_all();
+                return seat.map(|seat| Claim {
+                    seat,
                     pool: self.clone(),
                 });
             }
@@ -358,6 +378,38 @@ mod tests {
     }
 
     #[test]
+    fn those_who_wait_go_in_the_order_they_came() {
+        let pool = Pool::default();
+        let seat = |backend| Seat {
+            backend,
+            host: "h".into(),
+            port: 1,
+            spec: "m".into(),
+        };
+        let (npu, gpu) = (seat(Backend::Npu), seat(Backend::Gpu));
+        let first = pool.claim(std::slice::from_ref(&npu), || false).unwrap();
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for n in 0..4 {
+                let (pool, npu, order) = (&pool, &npu, &order);
+                scope.spawn(move || {
+                    // The second gives up, and holds no one back.
+                    let claim = pool.claim(std::slice::from_ref(npu), || n == 1);
+                    order.lock().unwrap().extend(claim.map(|_| n));
+                });
+                while pool.0.0.lock().unwrap().number < n + 2 {
+                    std::thread::yield_now();
+                }
+            }
+            // No one waits for the GPU.
+            assert!(pool.claim(&[npu.clone(), gpu], || false).is_some());
+            drop(first);
+        });
+        assert_eq!(*order.lock().unwrap(), [0, 2, 3]);
+        assert!(pool.0.0.lock().unwrap().line.is_empty());
+    }
+
+    #[test]
     fn a_lane_is_offered_the_models_it_can_run() {
         let row = |id: &str, runs| ModelRow {
             id: id.into(),
@@ -368,11 +420,18 @@ mod tests {
         let rows = [
             row("any", &[Backend::Gpu, Backend::Cpu][..]),
             row("apple", &[Backend::Npu]),
+            row("apple-32k", &[Backend::Npu]),
             row("metal", &[Backend::Gpu]),
         ];
-        assert_eq!(fitting(&rows, Backend::Gpu), ["metal", "any"]);
-        assert_eq!(fitting(&rows, Backend::Npu), ["apple"]);
-        assert_eq!(fitting(&rows, Backend::Cpu), ["any"]);
+        let window = |id: &str| match id {
+            "apple" => Some(4096),
+            "metal" => None,
+            _ => Some(32768),
+        };
+        let fit = |backend| fitting(&rows, backend, window);
+        assert_eq!(fit(Backend::Gpu), ["metal", "any"]);
+        assert_eq!(fit(Backend::Npu), ["apple-32k", "apple"]);
+        assert_eq!(fit(Backend::Cpu), ["any"]);
     }
 
     #[cfg(unix)]
