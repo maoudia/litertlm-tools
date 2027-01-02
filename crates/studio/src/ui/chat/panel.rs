@@ -39,6 +39,14 @@ pub enum PanelTab {
 }
 
 impl PanelTab {
+    /// The terminal and a page fill the height and scroll themselves.
+    fn scrolls(self) -> bool {
+        matches!(
+            self,
+            Self::Context | Self::Monitor | Self::Model | Self::Agents | Self::Call
+        )
+    }
+
     fn width(self) -> f32 {
         // Command output, pages and three lanes need more room than the rest.
         if matches!(self, PanelTab::Terminal | PanelTab::Agents | PanelTab::Page) {
@@ -492,11 +500,7 @@ impl ChatView {
                 .h_full()
                 .p_3()
                 .pt(px(36.))
-                // The terminal fills the height and scrolls itself.
-                .map(|this| match tab {
-                    PanelTab::Terminal | PanelTab::Page => this,
-                    _ => this.overflow_y_scroll(),
-                })
+                .when(tab.scrolls(), |this| this.overflow_y_scroll())
                 .border_l_1()
                 .border_color(theme.border)
                 .bg(theme.bg)
@@ -851,6 +855,12 @@ mod tests {
         assert_eq!(cached(&usage(1, 100)), Some(1));
         assert_eq!(cached(&usage(0, 100)), None);
         assert_eq!(cached(&usage(5, 0)), None);
+    }
+
+    #[test]
+    fn what_scrolls_itself_is_not_scrolled_twice() {
+        assert!(PanelTab::Agents.scrolls());
+        assert!(!PanelTab::Terminal.scrolls() && !PanelTab::Page.scrolls());
     }
 
     #[test]

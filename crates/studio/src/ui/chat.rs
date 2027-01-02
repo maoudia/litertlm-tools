@@ -5961,6 +5961,11 @@ mod ui_tests {
             v.selected_preset = Some(0);
             v.choose_project(Some(Project::new(home.path().to_path_buf(), "")), cx);
         });
+        settle(cx, |cx| view.read_with(cx, |v, _| !v.skills.is_empty()));
+        view.update(cx, |v, cx| {
+            v.new_chat(cx);
+            assert!(!v.skills.is_empty(), "a new chat has them too");
+        });
         set_msgs(&view, vec![msg(Role::User, "question"), reply], cx);
         view.update(cx, |v, _| {
             v.enabled.search = true;
