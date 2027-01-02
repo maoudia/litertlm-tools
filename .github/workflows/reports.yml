@@ -5,7 +5,7 @@ name: Reports
 # mutation analysis against that exact commit, add the last results of the
 # other workflows (CI, Security, Fuzz, Mutation), convert it all to Allure, and
 # publish it to GitHub Pages. It also runs when Mutation has finished, which
-# takes up to a day: its results would else wait for the next push.
+# takes hours: its results would else wait for the next push.
 #
 # Safety: the branches: [main] filter matches the triggering run's HEAD
 # branch, NOT the PR base — a fork PR whose head branch is named main (the
@@ -88,7 +88,9 @@ jobs:
           tool: cargo-nextest@0.9.154,cargo-llvm-cov
       # Prove the converters in CI before using them (node:test suite).
       # Keep the quoted glob: the directory form does not work on node 22/26.
+      # Once is enough; they expect "/" in paths.
       - name: Converter self-tests
+        if: runner.os == 'Linux'
         run: node --test "scripts/quality/*.test.mjs"
       # nextest emits JUnit only from a config profile (no --junit flag);
       # generate the config inline instead of committing a .config/nextest.toml

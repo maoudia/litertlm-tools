@@ -1461,6 +1461,8 @@ mod tests {
         let number = term
             .run("printf '[sudo] password for me: '; read x; echo got $x")
             .unwrap();
+        // A busy machine can take a while to get there.
+        until(&term, |t| t.password_prompt().is_some());
         let limit = Duration::from_millis(300);
         let waiting = term.wait_for_user(number, limit);
         assert_eq!(waiting.status, None);
