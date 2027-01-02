@@ -105,9 +105,10 @@ jobs:
           [profile.default]
           slow-timeout = { period = "30s", terminate-after = 1 }
           END
+          # Fewer at once than on Linux: this runner has 3 cores.
           cargo mutants -p lmkit-cli -p lmkit-studio "${only[@]}" --shard "$SHARD" \
             --test-tool nextest --timeout 180 -o mutation-out \
-            -- --config-file "$RUNNER_TEMP/nextest.toml" --test-threads 12 -E 'not test(the_app_opens)' || {
+            -- --config-file "$RUNNER_TEMP/nextest.toml" --test-threads 6 -E 'not test(the_app_opens)' || {
             code=$?
             # 3: a mutant hung the tests, so they noticed it. 2 (missed) fails.
             [ "$code" -eq 3 ] || exit "$code"
